@@ -1,0 +1,847 @@
+#!/usr/bin/env python3
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import csv
+from datetime import datetime, timezone
+from difflib import SequenceMatcher
+import html as html_lib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import os
+from pathlib import Path
+import re
+import threading
+from urllib.parse import parse_qs, quote_plus, unquote, urlparse
+from urllib.request import Request, urlopen
+import uuid
+import webbrowser
+
+import domain_watch as dw
+import dw_plus as dp
+
+
+def _reports_dir():
+    for base in (Path(__file__).resolve().parent, Path.home()):
+        d = base / "reports"
+        try:
+            d.mkdir(exist_ok=True)
+            (d / ".w").write_text("1")
+            return d
+        except OSError:
+            continue
+    raise SystemExit("Yazılabilir bir klasör bulunamadı.")
+
+
+REPORTS = _reports_dir()
+REPORTED = REPORTS / "reported.json"
+OK_DOM = re.compile(r"(?=.{3,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+KW, HITS = [], {}
+DEADLINE = 20
+
+
+def safe_fetch(domain, timeout=6, max_bytes=400_000):
+    try:
+        page = _original_fetch(domain, timeout=timeout, max_bytes=max_bytes)
+        if page:
+            low = page.get("html", "").lower()
+            HITS[domain] = sum(1 for k in KW if k and k in low)
+        return page
+    except Exception:
+        return None
+
+
+_original_fetch = dw.fetch
+dw.fetch = safe_fetch
+
+
+def with_deadline(fn, sec, *a):
+    box = {}
+    t = threading.Thread(target=lambda: box.setdefault("r", fn(*a)), daemon=True)
+    t.start()
+    t.join(sec)
+    return box.get("r")
+
+
+def check(domain, kind, orig_host, orig_feat, brand, own, do_fetch):
+    try:
+        rec = with_deadline(dw.analyze, DEADLINE, domain, kind, orig_host, orig_feat, brand, do_fetch)
+        if rec is None:
+            return {"domain": domain, "resolves": False, "score": 0, "notes": "zaman aşımı"}
+        host = urlparse(rec.get("final_url") or "").hostname or ""
+        if rec.get("final_url") and any(host == o or host.endswith("." + o) for o in own):
+            rec.update(redirects_to_original=True, score=5, notes="Orijinal siteye yönleniyor")
+        return rec
+    except Exception as e:
+        return {"domain": domain, "resolves": False, "score": 0, "notes": f"hata: {e}"}
+
+
+def to_idna(d):
+    try:
+        return d.encode("idna").decode("ascii")
+    except UnicodeError:
+        return None
+
+
+def valid_domain(value):
+    try:
+        normalized = dw.normalize_domain(value).removeprefix("www.")
+        return normalized if OK_DOM.fullmatch(normalized) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def http_json(url, timeout=15):
+    try:
+        with urlopen(Request(url, headers={"User-Agent": dw.UA}), timeout=timeout) as r:
+            return json.loads(r.read(5_000_000).decode("utf-8", "replace"))
+    except Exception:
+        return None
+
+
+def http_text(url, timeout=10):
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
+    }
+    with urlopen(Request(url, headers=headers), timeout=timeout) as r:
+        raw = r.read(1_500_000)
+        try:
+            return raw.decode(r.headers.get_content_charset() or "utf-8", "replace")
+        except LookupError:
+            return raw.decode("utf-8", "replace")
+
+
+def _clean_search_url(href):
+    if not href:
+        return None
+    if "uddg=" in href:
+        qs = parse_qs(urlparse(href).query)
+        if "uddg" in qs:
+            return unquote(qs["uddg"][0])
+    if "/RU=" in href:
+        try:
+            return unquote(href.split("/RU=")[1].split("/RK=")[0])
+        except Exception:
+            return None
+    if href.startswith("http"):
+        return href
+    return None
+
+
+def search_google_api(keyword, num=8):
+    api_key = os.environ.get("GOOGLE_API_KEY", "").strip()
+    cx = os.environ.get("GOOGLE_CX", "").strip()
+    if not api_key or not cx:
+        return None
+    url = f"https://www.googleapis.com/customsearch/v1?key={quote_plus(api_key)}&cx={quote_plus(cx)}&q={quote_plus(keyword)}&num={min(num, 10)}"
+    data = http_json(url, timeout=12)
+    if not data or "items" not in data:
+        return []
+    return [{"title": it.get("title", ""), "url": it.get("link", ""), "source": "google-api"} for it in data["items"] if it.get("link")]
+
+
+def search_ddg_html(keyword, max_results=8):
+    raw_html = http_text(f"https://html.duckduckgo.com/html/?q={quote_plus(keyword)}", timeout=10)
+    out = []
+    for m in re.finditer(r'<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', raw_html, re.S):
+        real = _clean_search_url(html_lib.unescape(m.group(1)))
+        title = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", m.group(2))).strip()
+        if real:
+            out.append({"title": title, "url": real, "source": "duckduckgo"})
+        if len(out) >= max_results:
+            break
+    return out
+
+
+def search_yahoo_html(keyword, max_results=8):
+    raw_html = http_text(f"https://search.yahoo.com/search?p={quote_plus(keyword)}", timeout=10)
+    out = []
+    for m in re.finditer(r'<a[^>]*class="[^"]*ac-algo[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', raw_html, re.S):
+        real = _clean_search_url(html_lib.unescape(m.group(1)))
+        title = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", m.group(2))).strip()
+        if real and "yahoo.com" not in (urlparse(real).hostname or ""):
+            out.append({"title": title, "url": real, "source": "yahoo"})
+        if len(out) >= max_results:
+            break
+    return out
+
+
+def search_keyword_live(keyword, max_results=8):
+    g_res = search_google_api(keyword, num=max_results)
+    if g_res is not None:
+        return g_res
+    for fn in (search_ddg_html, search_yahoo_html):
+        try:
+            res = fn(keyword, max_results=max_results)
+            if res:
+                return res
+        except Exception:
+            continue
+    return []
+
+
+def classify_search_hit(item, brand, own_set, official_domain):
+    host = (urlparse(item["url"]).hostname or "").lower().removeprefix("www.")
+    reg_brand, _ = dw.split_domain(host) if host else ("", "")
+    trusted = any(host == o or host.endswith("." + o) for o in own_set)
+    sim = SequenceMatcher(None, brand.lower(), reg_brand.lower()).ratio()
+    lookalike = (brand.lower() in host and not trusted) or (sim >= 0.65 and not trusted)
+
+    if trusted:
+        status, risk, label = "safe", 0, "GÜVENİLİR SİTE"
+        reason = f"Onaylı adres ({host}) ile eşleşiyor."
+    elif lookalike:
+        status, risk, label = "danger", 85, "TAKLİT YÖNLENDİRME ŞÜPHESİ"
+        reason = f"'{official_domain}' yerine '{host}' adresine çıkıyor (benzerlik: %{int(sim * 100)})."
+    else:
+        status, risk, label = "warning", 45, "FARKLI SİTE"
+        reason = f"'{host}' adresi resmi site ({official_domain}) dışında bir bağlantı."
+
+    return {
+        "title": item.get("title") or "Başlıksız",
+        "url": item["url"],
+        "domain": host,
+        "source": item.get("source", "web"),
+        "status": status,
+        "risk": risk,
+        "label": label,
+        "reason": reason,
+    }
+
+
+def ct_candidates(brand, domain):
+    out = set()
+    data = http_json(f"https://crt.sh/?q=%25{brand}%25&output=json", 20)
+    if not isinstance(data, list):
+        return out
+    for row in data[:10000]:
+        for n in str(row.get("name_value", "")).lower().split("\n"):
+            parts = n.strip().lstrip("*.").split(".")
+            if len(parts) < 2:
+                continue
+            k = 3 if len(parts) >= 3 and parts[-2] in ("com", "net", "org", "gov", "edu", "co") else 2
+            reg = ".".join(parts[-k:])
+            if brand in reg and reg != domain:
+                out.add(reg)
+    return out
+
+
+def rdap_age(domain):
+    d = http_json(f"https://rdap.org/domain/{domain}", 8) or {}
+    for ev in d.get("events", []):
+        if ev.get("eventAction") == "registration":
+            try:
+                t = datetime.fromisoformat(ev["eventDate"].replace("Z", "+00:00"))
+                return (datetime.now(timezone.utc) - t).days
+            except Exception:
+                return None
+    return None
+
+
+def enrich(r):
+    why, s = [], r["score"]
+    if r.get("redirects_to_original"):
+        r["why"], r["why_text"] = ["Orijinale yönleniyor"], "Orijinale yönleniyor"
+        return
+    age = rdap_age(r["domain"]) if r.get("_rdap") else None
+    r["age_days"] = age
+    if age is not None:
+        if age < 30:
+            s += 25; why.append(f"{age} gün önce kayıtlanmış (çok yeni)")
+        elif age < 180:
+            s += 12; why.append(f"{age} gün önce kayıtlanmış (yeni)")
+        else:
+            why.append(f"{age} gün önce kayıtlanmış")
+    if r.get("technique") == "ct-log":
+        why.append("Marka adıyla sertifika alınmış")
+    if r.get("technique") == "search-hit":
+        s += 10; why.append("Arama sonuçlarında / reklam yönlendirmesinde çıktı")
+    if r.get("technique") in ("custom-keyword", "typo-keyword"):
+        why.append("Anahtar kelimenizden türetilmiş domain")
+    if r.get("tls_verified") is False:
+        why.append("HTTPS sertifikası doğrulanamadı")
+    if r.get("similarity", 0) >= 0.4:
+        why.append(f"Sayfa içeriği orijinale %{int(r['similarity'] * 100)} benziyor")
+    if r.get("has_password"):
+        why.append("Şifre/giriş formu var")
+    if r.get("has_card"):
+        why.append("Kart/IBAN alanı var")
+    if r.get("mentions_brand"):
+        why.append("Sayfada marka adı geçiyor")
+    h = HITS.get(r["domain"], 0)
+    if h:
+        s += min(15, 5 * h); why.append(f"Anahtar kelimelerden {h} tanesi sayfada geçiyor")
+    if not r.get("http_status"):
+        why.append("Sayfa yanıt vermiyor")
+    r["score"], r["why"], r["why_text"] = min(s, 100), why, "; ".join(why)
+
+
+def safe_enrich(r):
+    try:
+        enrich(r)
+    except Exception as e:
+        r["why"], r["why_text"] = [f"kanıt toplanamadı: {e}"], ""
+
+
+def abuse_contacts(domain):
+    out = set()
+    def walk(ents):
+        for e in ents or []:
+            if "abuse" in e.get("roles", []):
+                for it in (e.get("vcardArray") or [None, []])[1]:
+                    if it and it[0] == "email":
+                        out.add(it[3])
+            walk(e.get("entities"))
+    walk((http_json(f"https://rdap.org/domain/{domain}", 8) or {}).get("entities"))
+    return sorted(out)
+
+
+def build_report(job, dom):
+    rec = next((r for r in job.get("results", []) if r["domain"] == dom), {})
+    orig = job.get("original", {}).get("domain", "")
+    text = (
+        f"Konu: Marka taklidi / oltalama şüphesi taşıyan web sitesi bildirimi\n\n"
+        f"Bildirilen adres: {dom}\n"
+        f"Taklit edilen orijinal site: {orig}\n"
+        f"Tespit tarihi: {datetime.now().strftime('%d.%m.%Y')}\n"
+        f"IP adres(ler)i: {rec.get('ips', '-')}\n\nGözlemler:\n"
+        + "".join(f"- {w}\n" for w in rec.get("why", []))
+        + "\nBildirimi yapan: [Ad Soyad / Kurum]\nİletişim: [e-posta / telefon]\n"
+    )
+    m = json.loads(REPORTED.read_text()) if REPORTED.exists() else {}
+    return {"draft": text, "abuse": abuse_contacts(dom), "reported": m.get(dom, "")}
+
+
+JOBS = {}
+SCAN_LOCK = threading.Lock()
+
+
+def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=()):
+    job = JOBS[jid]
+    if not SCAN_LOCK.acquire(blocking=False):
+        job.update(status="error", error="Başka bir tarama sürüyor. Bitmesini bekleyin.")
+        return
+    try:
+        domain = dw.normalize_domain(url).removeprefix("www.")
+        brand, tld = dw.split_domain(domain)
+
+        KW[:] = sorted({w for k in keywords for w in k.lower().split() if len(w) >= 3} | {k.lower() for k in keywords})
+        HITS.clear()
+        job.update(stage="Orijinal site inceleniyor")
+        page = dw.fetch(domain)
+        orig_feat = dw.features(page["html"]) if page else None
+        orig_host = (urlparse(page["final_url"]).hostname or domain).removeprefix("www.") if page else domain
+
+        own = {domain, orig_host} | set(own_extra)
+
+        search_hits = []
+        if keywords:
+            job.update(stage="Arama sonuçları taranıyor ve yönlendirmeler izleniyor")
+
+            def _v(h):
+                c = classify_search_hit(h, brand, own, domain)
+                c["keyword"] = h.get("keyword", "")
+                c["listed"] = h.get("listed", False)
+                try:
+                    return dp.verify_hit(c, own, brand)
+                except Exception:
+                    return c
+
+            hits = dp.search_all(keywords, search_keyword_live, depth=depth)
+            known = {h["url"] for h in hits}
+            job.update(stage="Tehdit akışları (OpenPhish, urlscan) taranıyor")
+            hits += [f for f in dp.threat_feeds(brand) if f["url"] not in known]
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                search_hits = list(ex.map(_v, hits))
+            search_hits.sort(key=lambda x: -x["risk"])
+
+        if manual:
+            job.update(stage="Tarayıcıdan eklenen linkler inceleniyor")
+            known = {h["url"] for h in search_hits}
+
+            def _vm(u):
+                u = u if "://" in u else "http://" + u
+                c = classify_search_hit({"title": "Tarayıcıdan eklendi", "url": u, "source": "tarayici"}, brand, own, domain)
+                c["keyword"] = "elle"
+                try:
+                    return dp.verify_hit(c, own, brand)
+                except Exception:
+                    return c
+
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                search_hits += list(ex.map(_vm, [u for u in manual if u not in known]))
+            search_hits.sort(key=lambda x: -x["risk"])
+
+        hit_cands = dp.hits_to_candidates(search_hits, brand, own)
+        cands = dw.generate_candidates(domain, extra_tlds=dp.tld_list(depth, tld))
+        for d, k in dp.keyword_candidates(domain, keywords, depth).items():
+            cands.setdefault(d, k)
+        for d, k in hit_cands.items():
+            cands.setdefault(d, k)
+        for kw in keywords:
+            k1, k2 = kw.replace(" ", ""), kw.replace(" ", "-")
+            vs = {k1, k2} if brand in k1 else {brand + k1, k1 + brand, f"{brand}-{k2}", f"{k2}-{brand}"}
+            for t in {tld, "com", "net"}:
+                for v in vs:
+                    d = to_idna(f"{v}.{t}")
+                    if d and d != domain and d not in cands:
+                        cands[d] = "custom-keyword"
+
+        job.update(stage="Sertifika kayıtları (crt.sh) taranıyor")
+        ct = set(ct_candidates(brand, domain)) | dp.ct_search(brand, dp.tokens(keywords, brand, 1), domain, depth)
+        for d in sorted(ct)[:{1: 400, 2: 1200, 3: 3000}[depth]]:
+            cands.setdefault(d, "ct-log")
+
+        seen_path = REPORTS / f"{brand}_seen.json"
+        seen = set(json.loads(seen_path.read_text())) if seen_path.exists() else set()
+        for o in own:
+            cands.pop(o, None)
+
+        n_cands = len(cands)
+        job.update(stage="DNS ön eleme yapılıyor", total=n_cands, done=0)
+        ipmap = dp.dns_sweep(cands, on_progress=lambda d, t: job.update(done=d, total=t))
+        clusters = dp.cluster(ipmap)
+        cands = {d: k for d, k in cands.items() if ipmap.get(d)}
+        stats = {"candidates": n_cands, "dns_live": len(cands), "depth": depth}
+
+        job.update(stage="Sahte domain adayları taranıyor", total=len(cands), done=0)
+        results = []
+        with ThreadPoolExecutor(max_workers=32) as ex:
+            futs = [ex.submit(check, d, k, orig_host, orig_feat, brand, own, fetch_pages) for d, k in cands.items()]
+            for f in as_completed(futs):
+                results.append(f.result())
+                job["done"] += 1
+
+        live = [r for r in results if r.get("resolves")]
+        for r in live:
+            r["new"] = r["domain"] not in seen
+        top = sorted(live, key=lambda r: -r["score"])[:60]
+        for r in top:
+            r["_rdap"] = r["score"] >= 25
+        job.update(stage="Kayıt tarihi ve kanıtlar inceleniyor")
+        with ThreadPoolExecutor(max_workers=10) as ex:
+            list(ex.map(safe_enrich, live))
+        dp.apply_cluster_signals(live, clusters)
+        dp.apply_safe_browsing(search_hits, live)
+        search_hits.sort(key=lambda x: -x["risk"])
+        live.sort(key=lambda r: -r["score"])
+        seen_path.write_text(json.dumps(sorted(seen | {r["domain"] for r in live})))
+
+        google_enabled = bool(os.environ.get("GOOGLE_API_KEY") and os.environ.get("GOOGLE_CX"))
+        job.update(
+            status="done",
+            stage="Tamamlandı",
+            results=live,
+            search_hits=search_hits,
+            google_api_active=google_enabled,
+            search_engine=dp.source_summary(search_hits),
+            stats=stats,
+            original={"domain": domain, "title": orig_feat["title"] if orig_feat else ""},
+        )
+    except Exception as e:
+        job.update(status="error", error=str(e))
+    finally:
+        SCAN_LOCK.release()
+
+
+CSV_FIELDS = ["new", "score", "domain", "technique", "similarity", "has_password", "has_card",
+              "mentions_brand", "http_status", "tls_verified", "title", "ips", "final_url", "age_days", "why_text", "notes"]
+
+PAGE = r"""<!doctype html><html lang="tr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Sahte Domain &amp; Yönlendirme Taraması</title>
+<style>
+:root{--bg:#080b0f;--panel:#0e131b;--panel-2:#151c28;--line:rgba(226,232,240,.11);--line-gold:rgba(212,175,106,.34);
+--ink:#f2f5fa;--mute:#9aa7ba;--gold:#d4af6a;--gold-soft:rgba(212,175,106,.13);--red:#ef6a57;--red-bg:rgba(239,106,87,.16);
+--amber:#eab24a;--amber-bg:rgba(234,178,74,.16);--green:#3fc287;--green-bg:rgba(63,194,135,.16);--grey:#7a869a}
+*{box-sizing:border-box}
+html{font-size:17px}
+body{margin:0;background:radial-gradient(1000px 520px at 50% -12%,rgba(212,175,106,.11),transparent 62%),var(--bg);color:var(--ink);font:1rem/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;-webkit-font-smoothing:antialiased}
+main{max-width:1240px;margin:0 auto;padding:42px 28px 100px}
+.top{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:28px;padding-bottom:22px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:16px}
+.mark{width:18px;height:18px;border-radius:5px;background:var(--gold);box-shadow:0 0 22px rgba(212,175,106,.55);flex:none}
+h1{font:700 2rem/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;margin:0;letter-spacing:-.01em}
+.sub{color:var(--mute);font-size:1rem;margin:6px 0 0;max-width:760px}
+.pill{font-size:.85rem;color:var(--gold);background:var(--gold-soft);border:1px solid var(--line-gold);padding:7px 16px;border-radius:999px;font-weight:600}
+form{background:linear-gradient(180deg,var(--panel),#0b1017);border:1px solid var(--line);border-radius:18px;padding:30px;display:grid;gap:22px;box-shadow:0 20px 60px rgba(0,0,0,.35)}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:22px}
+@media(max-width:820px){.grid2{grid-template-columns:1fr}main{padding:26px 16px 80px}h1{font-size:1.5rem}}
+label{font-size:.95rem;font-weight:600;color:#e3e9f3;display:block;margin-bottom:8px}
+.hint{color:var(--mute);font-size:.85rem;margin-top:7px}
+input[type=text]{width:100%;font:inherit;font-size:1.05rem;min-height:54px;padding:13px 16px;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+input[type=text]::placeholder{color:#5c6a7d}
+input:focus,button:focus,select:focus,textarea:focus{outline:none;border-color:var(--gold);box-shadow:0 0 0 3px rgba(212,175,106,.22)}
+.foot{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;padding-top:4px}
+.chk{display:inline-flex;align-items:center;gap:11px;color:var(--mute);font-size:.95rem;cursor:pointer;margin:0;font-weight:400}
+.chk input{accent-color:var(--gold);cursor:pointer;width:20px;height:20px}
+button{font:inherit;font-size:.98rem;font-weight:600;padding:12px 22px;border-radius:11px;border:1px solid var(--gold);background:var(--gold);color:#0b0e13;cursor:pointer;transition:transform .12s,filter .12s}
+button:hover{filter:brightness(1.08);transform:translateY(-1px)}
+#go{font-size:1.1rem;padding:16px 42px;box-shadow:0 8px 28px rgba(212,175,106,.25)}
+button.ghost{background:var(--panel-2);color:var(--ink);border-color:var(--line)}
+button.ghost:hover{border-color:var(--line-gold);color:var(--gold)}
+button:disabled{opacity:.45;cursor:wait;transform:none}
+#msg{color:var(--red);font-size:1rem;min-height:1.4em;margin:14px 2px 0}
+#prog{margin-top:22px;background:var(--panel);border:1px solid var(--line-gold);border-radius:14px;padding:20px 24px}
+.pmeta{display:flex;justify-content:space-between;gap:12px;font-size:1.05rem;font-weight:600}
+#bar{height:10px;background:rgba(255,255,255,.07);border-radius:999px;overflow:hidden;margin-top:14px}
+#bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--gold),#f0d9a0);transition:width .35s}
+#out{margin-top:36px}
+.meta-bar{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px 20px;font-size:.92rem;color:var(--mute)}
+.meta-bar strong{color:var(--ink)}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px;margin:22px 0 8px}
+.stat{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px 22px;display:flex;flex-direction:column;gap:4px}
+.stat b{font-size:2.6rem;line-height:1;font-weight:700;font-variant-numeric:tabular-nums}
+.stat span{color:var(--mute);font-size:.95rem}
+.stat.danger{border-color:rgba(239,106,87,.4);background:linear-gradient(180deg,var(--red-bg),var(--panel))}.stat.danger b{color:var(--red)}
+.stat.warning{border-color:rgba(234,178,74,.35)}.stat.warning b{color:var(--amber)}
+.stat.safe b{color:var(--green)}
+h2{font-size:1.35rem;font-weight:700;margin:34px 0 14px}
+.sechead{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;margin-top:34px}
+.sechead h2{margin:0}
+.tools{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:14px 0}
+select{font:inherit;font-size:.98rem;padding:11px 14px;border-radius:10px;border:1px solid var(--line);background:var(--panel);color:var(--ink)}
+.cards{display:grid;gap:16px;margin-top:14px}
+.card{background:var(--panel);border:1px solid var(--line);border-left:6px solid var(--grey);border-radius:14px;padding:20px 24px}
+.card.danger{border-left-color:var(--red);background:linear-gradient(90deg,rgba(239,106,87,.07),var(--panel) 40%)}
+.card.warning{border-left-color:var(--amber)}.card.safe{border-left-color:var(--green)}
+.ch{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px}
+.src{color:var(--mute);font-size:.82rem;border:1px solid var(--line);border-radius:6px;padding:2px 9px}
+.risk{margin-left:auto;font-weight:700;font-size:.95rem;color:var(--mute)}
+.card h3{margin:0 0 4px;font-size:1.15rem;font-weight:600}
+.why{margin:10px 0 0;font-size:1rem;color:#d9e1ee}
+.chain{list-style:none;margin:14px 0 0;padding:12px 16px;display:grid;gap:8px;background:var(--bg);border:1px solid var(--line);border-radius:10px}
+.chain li{display:flex;gap:12px;align-items:baseline;font:.86rem ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;word-break:break-all}
+.how{flex:none;background:var(--panel-2);border:1px solid var(--line-gold);border-radius:6px;padding:1px 9px;color:var(--gold);font-size:.74rem}
+.wrap{overflow-x:auto;background:var(--panel);border:1px solid var(--line);border-radius:14px}
+table{border-collapse:collapse;width:100%;min-width:900px;font-size:.95rem}
+th,td{text-align:left;padding:16px 18px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:.8rem;text-transform:uppercase;letter-spacing:.06em;color:var(--mute);font-weight:600;background:rgba(255,255,255,.02)}
+tr:last-child td{border-bottom:0}
+tbody tr:hover{background:rgba(255,255,255,.025)}
+.dom{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.92rem;color:#e9eff9;word-break:break-all;user-select:all}
+.rk{display:inline-flex;align-items:center;justify-content:center;width:52px;height:52px;border-radius:50%;border:3px solid var(--c);color:var(--c);font-weight:700;font-size:1.05rem}
+.new{background:var(--gold-soft);color:var(--gold);border:1px solid var(--line-gold);border-radius:6px;font-size:.72rem;padding:2px 8px;margin-left:8px;font-family:system-ui}
+.tag{display:inline-block;border-radius:8px;font-size:.82rem;font-weight:700;padding:5px 12px;letter-spacing:.01em}
+.tag.danger{background:var(--red-bg);color:var(--red)}.tag.warning{background:var(--amber-bg);color:var(--amber)}.tag.safe{background:var(--green-bg);color:var(--green)}
+.t{color:var(--mute);font-size:.9rem}
+#rp{margin-top:28px;background:var(--panel);border:1px solid var(--line-gold);border-radius:16px;padding:26px}
+textarea{width:100%;font:.95rem/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;padding:14px;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+a{color:var(--gold);text-decoration:none}a:hover{text-decoration:underline}
+details{background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:14px 18px}
+summary{cursor:pointer;font-weight:600;color:var(--gold)}
+.qrow{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:8px 0}
+.qa{border:1px solid var(--line-gold);border-radius:8px;padding:6px 14px;font-size:.9rem;background:var(--panel-2)}
+.note-foot{margin-top:22px;color:var(--mute);font-size:.88rem}
+</style></head><body><main>
+ <div class="top">
+  <div class="brand">
+   <span class="mark" aria-hidden="true"></span>
+   <div>
+    <h1>Sahte Domain ve Yönlendirme Taraması</h1>
+    <p class="sub">Marka taklidi domainleri, arama yönlendirmelerini ve risk kanıtlarını tek konsolda analiz eder.</p>
+   </div>
+  </div>
+  <span class="pill">AegisWatch · v1.3</span>
+ </div>
+
+ <form id="f">
+  <div class="grid2">
+   <div>
+    <label for="url">Orijinal sitenin güncel adresi</label>
+    <input id="url" type="text" placeholder="https://site.com" autocomplete="off">
+    <div class="hint">Korunacak ana domain veya tam URL.</div>
+   </div>
+   <div>
+    <label for="own">Güncel / güvenilir domainler</label>
+    <input id="own" type="text" placeholder="site.com.tr, destek.site.com" autocomplete="off">
+    <div class="hint">Virgülle ayırın; size ait adresler riskten düşülür.</div>
+   </div>
+  </div>
+  <div>
+   <label for="kw">Aranacak anahtar kelimeler</label>
+   <input id="kw" type="text" placeholder="site giriş, site kampanya, site destek" autocomplete="off">
+   <div class="hint">Virgülle ayırın; arama motoru yönlendirmeleri ve aday varyasyonlar bu kelimelerle zenginleştirilir.</div>
+  </div>
+  <div class="grid2">
+    <div>
+     <label for="depth">Tarama derinliği</label>
+     <select id="depth" style="width:100%;min-height:54px"><option value="1">Hızlı: az aday, kısa süre</option><option value="2" selected>Standart: dengeli</option><option value="3">Derin: en çok aday, en uzun süre</option></select>
+     <div class="hint">Derin taramada anahtar kelimeler çok daha fazla uzantı ve yazım hatasıyla denenir, arama sonuçları birden fazla sayfadan çekilir.</div>
+    </div><div></div>
+   </div>
+   <details id="manual">
+    <summary>Chrome / Opera ile elle arama yap ve bulduğum linkleri ekle (isteğe bağlı)</summary>
+    <div class="hint" style="margin:10px 0">Aşağıdaki bağlantılar anahtar kelimelerinle arama sayfalarını <strong>kendi tarayıcında</strong> açar. Sahte siteleri veya sponsorlu (reklam) sonuçları görürsen linke <strong>tıklamadan</strong>, sağ tık &rarr; "Bağlantı adresini kopyala" ile aşağıya yapıştır. Sistem her linkin gerçekte nereye yönlendirdiğini izler.</div>
+    <div id="qlinks"></div>
+    <textarea id="manualurls" rows="5" placeholder="Her satıra bir link veya domain&#10;https://ornek-giris.xyz/login&#10;ornek-destek.top"></textarea>
+   </details>
+   <div class="foot">
+   <label class="chk"><input id="fp" type="checkbox" checked> Sayfa içeriklerini ve benzerliği karşılaştır</label>
+   <button id="go" type="submit">Taramayı başlat</button>
+  </div>
+ </form>
+
+ <p id="msg" role="alert"></p>
+
+ <div id="prog" hidden>
+  <div class="pmeta"><span id="stage">Başlatılıyor</span><span class="t" id="cnt"></span></div>
+  <div id="bar"><i></i></div>
+ </div>
+
+ <section id="out" hidden>
+  <div class="meta-bar">
+   <span id="orig"></span>
+   <span id="engine"></span>
+  </div>
+
+  <div class="stats" id="stats"></div>
+
+  <div id="search-sec" hidden>
+   <div class="sechead">
+    <h2>Arama sonuçlarındaki yönlendirme kontrolü <span class="t" id="sct"></span></h2>
+    <select id="sf">
+     <option value="all">Tüm sonuçlar</option>
+     <option value="danger">Yalnızca tehlikeli</option>
+     <option value="warning">Yalnızca şüpheli</option>
+     <option value="safe">Yalnızca güvenilir</option>
+    </select>
+   </div>
+   <div class="cards" id="srows"></div>
+  </div>
+
+  <h2 id="sum"></h2>
+  <div class="tools">
+   <label class="t" for="min">Filtre:</label>
+   <select id="min">
+    <option value="0">Tüm kayıtlı domainler</option>
+    <option value="20" selected>Tüm canlı benzer domainler (20+)</option>
+     <option value="30">Orta ve yüksek risk (30+)</option>
+    <option value="60">Yalnızca yüksek risk (60+)</option>
+   </select>
+   <button class="ghost" id="copy" type="button">Adresleri kopyala</button>
+   <button class="ghost" id="csv" type="button">CSV indir</button>
+  </div>
+  <div class="wrap"><table><thead><tr><th>Risk</th><th>Adres</th><th>Teknik</th><th>Benzerlik</th><th>Kanıtlar</th><th></th></tr></thead><tbody id="rows"></tbody></table></div>
+
+  <section id="rp" hidden>
+   <h2 id="rh" style="margin-top:0"></h2>
+   <p class="t" id="rinfo"></p>
+   <textarea id="rtext" rows="10"></textarea>
+   <div class="tools">
+    <button id="rcopy" type="button">Metni kopyala</button>
+    <button class="ghost" id="rmark" type="button">Gönderdim, kaydet</button>
+    <button class="ghost" id="ralive" type="button">Hâlâ yayında mı?</button>
+    <span class="t" id="rstat"></span>
+   </div>
+   <div class="t">Bildirim kanalları: <a href="https://www.ihbarweb.org.tr/" target="_blank" rel="noopener">İhbarWeb</a> · <a href="https://www.usom.gov.tr/ihbar-bildir.html" target="_blank" rel="noopener">USOM</a> · <a href="https://safebrowsing.google.com/safebrowsing/report_phish/" target="_blank" rel="noopener">Google Safe Browsing</a></div>
+  </section>
+
+  <p class="note-foot">Risk skoru olasılık göstergesidir, kesin hüküm değildir; bildirim öncesi kanıtları doğrulayın.</p>
+ </section>
+</main>
+<script>
+const $=s=>document.querySelector(s);let job=null,rows=[],srows=[];
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const msg=t=>$('#msg').textContent=t||'';
+function qlinks(){
+ const kws=$('#kw').value.split(',').map(s=>s.trim()).filter(Boolean);
+ const E=[['Google','https://www.google.com/search?hl=tr&gl=tr&q='],['Bing','https://www.bing.com/search?setlang=tr&q='],['Yandex','https://yandex.com.tr/search/?text='],['DuckDuckGo','https://duckduckgo.com/?q='],['Brave','https://search.brave.com/search?q=']];
+ $('#qlinks').innerHTML=kws.length?kws.slice(0,6).map(k=>'<div class="qrow"><span class="t">'+esc(k)+':</span>'+E.map(([n,u])=>'<a class="qa" target="_blank" rel="noopener noreferrer" href="'+u+encodeURIComponent(k)+'">'+n+'</a>').join('')+'</div>').join(''):'<span class="t">Önce anahtar kelime kutusunu doldurun.</span>';
+}
+$('#kw').oninput=qlinks;qlinks();
+$('#f').onsubmit=async e=>{
+ e.preventDefault();
+ const url=$('#url').value.trim();
+ if(!url){msg('Lütfen orijinal sitenin adresini girin (örneğin https://site.com).');return}
+ msg('');$('#go').disabled=true;$('#out').hidden=true;$('#search-sec').hidden=true;$('#rp').hidden=true;
+ $('#prog').hidden=false;$('#stage').textContent='Başlatılıyor';$('#cnt').textContent='';$('#bar i').style.width='0';
+ const r=await fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url,keywords:$('#kw').value,own:$('#own').value,fetch_pages:$('#fp').checked,depth:$('#depth').value,manual:$('#manualurls').value})});
+ const j=await r.json();
+ if(!r.ok){msg(j.error);$('#go').disabled=false;$('#prog').hidden=true;return}
+ job=j.id;poll();
+};
+async function poll(){
+ const j=await (await fetch('/api/job?id='+job)).json();
+ if(j.status==='running'){
+  $('#stage').textContent=j.stage;
+  if(j.total){$('#cnt').textContent=j.done+' / '+j.total;$('#bar i').style.width=(100*j.done/j.total)+'%'}
+  setTimeout(poll,1200);return;
+ }
+ $('#go').disabled=false;$('#prog').hidden=true;
+ if(j.status==='error'){msg(j.error);return}
+ rows=j.results||[];srows=j.search_hits||[];
+ $('#orig').innerHTML='Hedef: <strong>'+esc(j.original.domain)+'</strong>'+(j.original.title?' · '+esc(j.original.title):'');
+ $('#engine').innerHTML='Arama Motoru: <strong>'+(j.search_engine||'Fallback Web Arama')+'</strong>'+(j.stats?' · Üretilen aday: <strong>'+j.stats.candidates+'</strong> · DNS canlı: <strong>'+j.stats.dns_live+'</strong>':'');
+ renderStats();renderSearch();render();$('#out').hidden=false;$('#out').scrollIntoView({behavior:'smooth'});
+}
+function chainHtml(x){
+ if(!x.chain||x.chain.length<2)return '';
+ return '<ol class="chain">'+x.chain.map(s=>{const i=s.indexOf(': ');return '<li><span class="how">'+esc(s.slice(0,i))+'</span><span>'+esc(s.slice(i+2))+'</span></li>'}).join('')+'</ol>';
+}
+function renderStats(){
+ const ok=r=>!r.redirects_to_original;
+ const hi=rows.filter(r=>r.score>=60&&ok(r)).length,mid=rows.filter(r=>r.score>=30&&r.score<60&&ok(r)).length;
+ const bad=srows.filter(x=>x.status==='danger').length;
+ $('#stats').innerHTML=[['Yüksek riskli domain',hi,'danger'],['Orta riskli domain',mid,'warning'],['Tehlikeli arama sonucu',bad,'danger'],['İncelenen arama sonucu',srows.length,'safe']]
+  .map(([l,n,c])=>`<div class="stat ${c}"><b>${n}</b><span>${l}</span></div>`).join('');
+}
+function renderSearch(){
+ if(!srows.length){$('#search-sec').hidden=true;return}
+ $('#search-sec').hidden=false;
+ const f=$('#sf').value,v=srows.filter(x=>f==='all'||x.status===f);
+ $('#sct').textContent='('+v.length+' / '+srows.length+')';
+ $('#srows').innerHTML=v.map(x=>`<article class="card ${esc(x.status)}">
+  <div class="ch"><span class="tag ${esc(x.status)}">${esc(x.label)}</span><span class="src">${esc(x.source||'web')}</span><span class="risk">Risk ${esc(x.risk)}</span></div>
+  <h3>${esc(x.title)}</h3><div class="dom">${esc(x.url)}</div>
+  <p class="why">${esc(x.reason)}</p>${chainHtml(x)}
+  <div class="t" style="margin-top:10px">Anahtar kelime: ${esc(x.keyword||'-')}</div></article>`).join('')||'<p class="t">Bu filtreyle eşleşen sonuç yok.</p>';
+}
+$('#sf').onchange=renderSearch;
+const col=s=>s>=60?'var(--red)':s>=30?'var(--amber)':'var(--grey)';
+const shown=()=>rows.filter(r=>r.score>=+$('#min').value&&!r.redirects_to_original);
+function render(){
+ const v=shown();
+ $('#sum').textContent=v.length?`Sahte domain adayları (${v.length})`:'Sahte domain adayları (0)';
+ $('#rows').innerHTML=v.map(r=>`<tr>
+  <td><span class="rk" style="--c:${col(r.score)}">${r.score}</span></td>
+  <td><span class="dom">${esc(r.domain)}</span>${r.new?'<span class="new">yeni</span>':''}${r.has_password?'<div class="t">şifre formu tespit edildi</div>':''}</td>
+  <td class="t">${esc(r.technique)}</td>
+  <td>${((r.similarity||0)*100).toFixed(0)}%</td>
+  <td class="t">${(r.why||[]).map(esc).join('<br>')||esc(r.notes)}${r.title?'<br><i>'+esc(r.title)+'</i>':''}</td>
+  <td><button class="ghost" data-d="${esc(r.domain)}">Şikayet hazırla</button></td>
+ </tr>`).join('') || '<tr><td colspan="6" class="t">Seçilen risk filtresiyle eşleşen kayıt bulunamadı.</td></tr>';
+}
+$('#min').onchange=()=>{render();renderStats()};
+let cur='';
+$('#rows').onclick=async e=>{
+ const d=e.target.dataset.d;if(!d)return;cur=d;
+ $('#rstat').textContent='';$('#rp').hidden=false;$('#rh').textContent=d+' için şikayet taslağı';$('#rtext').value='Hazırlanıyor...';
+ const j=await (await fetch('/api/report?id='+job+'&domain='+encodeURIComponent(d))).json();
+ $('#rtext').value=j.draft;
+ $('#rinfo').textContent='Şablon metin. Göndermeden önce kontrol edin. '+(j.abuse.length?'Abuse: '+j.abuse.join(', ')+'. ':'')+(j.reported?'Daha önce kaydedildi: '+j.reported+'.':'');
+ $('#rp').scrollIntoView({behavior:'smooth'});
+};
+$('#rcopy').onclick=async()=>{await navigator.clipboard.writeText($('#rtext').value);$('#rstat').textContent='Kopyalandı'};
+$('#rmark').onclick=async()=>{const j=await (await fetch('/api/mark',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({domain:cur})})).json();$('#rstat').textContent='Kaydedildi: '+j.date};
+$('#ralive').onclick=async()=>{$('#rstat').textContent='Kontrol ediliyor...';const j=await (await fetch('/api/alive?domain='+encodeURIComponent(cur))).json();$('#rstat').textContent=j.alive?'DNS kaydı aktif.':'DNS kaydı bulunamadı.'};
+$('#copy').onclick=async()=>{await navigator.clipboard.writeText(shown().map(r=>r.domain).join('\n'));$('#copy').textContent='Kopyalandı';setTimeout(()=>$('#copy').textContent='Adresleri kopyala',1500)};
+$('#csv').onclick=()=>location.href='/api/csv?id='+job;
+</script></body></html>"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def send(self, body, ctype="application/json", code=200, headers=None):
+        b = body.encode("utf-8") if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header("Content-Type", ctype + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(b)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Cache-Control", "no-store")
+        if ctype == "text/html":
+            self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        job = JOBS.get(parse_qs(u.query).get("id", [""])[0])
+        if u.path == "/":
+            return self.send(PAGE, "text/html")
+        dom = parse_qs(u.query).get("domain", [""])[0]
+        if u.path == "/api/alive" and valid_domain(dom):
+            return self.send(json.dumps({"alive": bool(dw.resolve(valid_domain(dom)))}))
+        if u.path == "/api/report" and job and valid_domain(dom):
+            return self.send(json.dumps(build_report(job, valid_domain(dom))))
+        if u.path == "/api/job" and job:
+            return self.send(json.dumps(job))
+        if u.path == "/api/csv" and job and job.get("results") is not None:
+            buf = io.StringIO()
+            w = csv.DictWriter(buf, fieldnames=CSV_FIELDS, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(job["results"])
+            return self.send("\ufeff" + buf.getvalue(), "text/csv",
+                             headers={"Content-Disposition": "attachment; filename=sahte_domainler.csv"})
+        self.send('{"error":"bulunamadı"}', code=404)
+
+    def do_POST(self):
+        try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return self.send('{"error":"Geçersiz içerik uzunluğu"}', code=400)
+        if content_length < 0 or content_length > 65536:
+            return self.send('{"error":"İstek boyutu sınırı aşıldı"}', code=413)
+        path = urlparse(self.path).path
+        if path == "/api/mark":
+            d = valid_domain(json.loads(self.rfile.read(content_length) or b"{}").get("domain", ""))
+            if not d:
+                return self.send("{}", code=400)
+            m = json.loads(REPORTED.read_text()) if REPORTED.exists() else {}
+            m.setdefault(d, datetime.now().strftime("%Y-%m-%d"))
+            REPORTED.write_text(json.dumps(m))
+            return self.send(json.dumps({"date": m[d]}))
+        if path != "/api/scan":
+            return self.send("{}", code=404)
+        try:
+            data = json.loads(self.rfile.read(content_length) or b"{}")
+            url = str(data.get("url", "")).strip()
+            kws = [re.sub(r"[^\w\s-]", "", k.lower()).strip() for k in str(data.get("keywords", "")).split(",")]
+            own = [valid_domain(o.strip()) for o in str(data.get("own", "")).split(",")]
+            own = [o for o in own if o][:50]
+            kws = [k for k in kws if k][:20]
+            manual = []
+            for ln in str(data.get("manual", "")).splitlines()[:300]:
+                ln = ln.strip()
+                if not ln or " " in ln:
+                    continue
+                u = ln if "://" in ln else "http://" + ln
+                h = urlparse(u).hostname
+                if h and "." in h:
+                    manual.append(u)
+            manual = list(dict.fromkeys(manual))[:100]
+        except Exception:
+            return self.send('{"error":"Geçersiz istek"}', code=400)
+        if not url:
+            return self.send('{"error":"Adres boş"}', code=400)
+        if not valid_domain(url):
+            return self.send(json.dumps({"error": "Geçerli bir domain veya URL girin."}, ensure_ascii=False), code=400)
+        finished = [key for key, value in JOBS.items() if value.get("status") in ("done", "error")]
+        for key in finished[:-19]:
+            JOBS.pop(key, None)
+        try:
+            depth = max(1, min(3, int(data.get("depth", 2))))
+        except (TypeError, ValueError):
+            depth = 2
+        jid = uuid.uuid4().hex[:12]
+        JOBS[jid] = {"id": jid, "status": "running", "stage": "Başlatılıyor", "total": 0, "done": 0}
+        threading.Thread(target=run_job, args=(jid, url, kws, bool(data.get("fetch_pages", True)), own, depth, manual), daemon=True).start()
+        self.send(json.dumps({"id": jid}))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Sahte domain tarayıcı (web arayüzü)")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--no-browser", action="store_true")
+    a = ap.parse_args()
+    port = int(os.environ.get("PORT", a.port))
+    host = "0.0.0.0" if os.environ.get("PORT") else "127.0.0.1"
+    if not os.environ.get("PORT"):
+        url = f"http://127.0.0.1:{port}"
+        print(f"[+] Arayüz hazır: {url}   (durdurmak için Ctrl+C)")
+        if not a.no_browser:
+            webbrowser.open(url)
+    else:
+        print(f"[+] Sunucu başlatılıyor: {host}:{port}")
+    ThreadingHTTPServer((host, port), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

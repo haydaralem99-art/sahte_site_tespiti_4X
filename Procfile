@@ -1,0 +1,1 @@
+web: python domain_watch_app.py --no-browser
