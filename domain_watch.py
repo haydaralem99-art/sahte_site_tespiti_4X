@@ -50,7 +50,7 @@ COMMON_TLDS = [
 ]
 
 _PARKED_RX = re.compile(
-    r"domain (?:is )?for sale|buy this domain|satılık domain|parked|sedoparking|this domain may be|hugedomains|dan\.com|afternic",
+    r"domain (?:is )?for sale|buy this domain|satılık domain|parked|sedoparking|this domain may be|hugedomains|dan\.com|afternic|website\.ws|your internet address for life",
     re.I,
 )
 
@@ -314,11 +314,11 @@ def analyze(domain, kind, original_domain, original_feat, brand, do_fetch=True):
             if rec["has_card"]:
                 score += 18
             if rec["is_parked"]:
-                score = max(5, score - 20)
+                score = min(15, max(5, score - 35))
                 rec["notes"] = "Park / satış sayfası görünüyor"
         else:
             rec["notes"] = "DNS var ama web sitesi yanıt vermiyor"
-    if kind in ("homoglyph", "keyword-suffix", "keyword-prefix", "digit-suffix", "omission", "repetition", "custom-keyword", "typo-keyword", "search-hit", "ad-redirect", "social-bio-link"):
+    if kind in ("homoglyph", "keyword-suffix", "keyword-prefix", "digit-suffix", "omission", "repetition", "custom-keyword", "typo-keyword", "search-hit", "ad-redirect", "social-bio-link") and not rec["is_parked"]:
         score += 8
-    rec["score"] = min(score, 100)
+    rec["score"] = min(15, rec["score"]) if rec["is_parked"] else min(score, 100)
     return rec
