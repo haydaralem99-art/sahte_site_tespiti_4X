@@ -49,6 +49,11 @@ COMMON_TLDS = [
     "shop", "store", "top", "app", "io", "com.tr", "net.tr", "tr",
 ]
 
+_PARKED_RX = re.compile(
+    r"domain (?:is )?for sale|buy this domain|satılık domain|parked|sedoparking|this domain may be|hugedomains|dan\.com|afternic",
+    re.I,
+)
+
 
 def normalize_domain(value):
     raw = str(value or "").strip()
@@ -144,7 +149,7 @@ def resolve(domain, timeout=4):
         return []
 
 
-UA = "Mozilla/5.0 (compatible; AegisWatch/1.2)"
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 _verified_ctx = ssl.create_default_context()
 _insecure_ctx = ssl.create_default_context()
 _insecure_ctx.check_hostname = False
@@ -180,7 +185,14 @@ def fetch(domain, timeout=6, max_bytes=400_000):
         return None
 
     for scheme in ("https", "http"):
-        req = Request(f"{scheme}://{domain}/", headers={"User-Agent": UA})
+        req = Request(
+            f"{scheme}://{domain}/",
+            headers={
+                "User-Agent": UA,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
+            },
+        )
         contexts = ((_verified_ctx, True), (_insecure_ctx, False)) if scheme == "https" else ((None, None),)
         for ctx, verified in contexts:
             try:
@@ -216,17 +228,23 @@ def fetch(domain, timeout=6, max_bytes=400_000):
 
 def features(html_text):
     title = re.search(r"<title[^>]*>(.*?)</title>", html_text, re.I | re.S)
+    clean_title = re.sub(r"\s+", " ", title.group(1)).strip() if title else ""
     text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", html_text, flags=re.I | re.S)
     text = re.sub(r"<[^>]+>", " ", text)
-    words = re.findall(r"\w+", text.lower())
+    plain = re.sub(r"\s+", " ", text).strip()
+    words = re.findall(r"\w+", plain.lower())
     structure = re.findall(r"<([a-z0-9]+)|class=[\"']([^\"']+)", html_text.lower())
     struct_tokens = {a or b for a, b in structure}
+    has_pass = bool(re.search(r"type=[\"']?password", html_text, re.I))
+    has_card = bool(re.search(r"(card.?number|kart.?no|cvv|cvc|iban)", html_text, re.I))
+    parked = bool(_PARKED_RX.search(clean_title + " " + plain[:1000])) and not has_pass and not has_card
     return {
-        "title": re.sub(r"\s+", " ", title.group(1)).strip() if title else "",
+        "title": clean_title,
         "words": words,
         "struct": struct_tokens,
-        "has_password": bool(re.search(r"type=[\"']?password", html_text, re.I)),
-        "has_card": bool(re.search(r"(card.?number|kart.?no|cvv|cvc|iban)", html_text, re.I)),
+        "has_password": has_pass,
+        "has_card": has_card,
+        "is_parked": parked,
         "links": set(re.findall(r"(?:src|href)=[\"']([^\"']+\.(?:png|jpg|jpeg|svg|ico|css|js))", html_text, re.I)),
     }
 
@@ -251,16 +269,17 @@ def similarity(orig, cand):
 
 def analyze(domain, kind, original_domain, original_feat, brand, do_fetch=True):
     ips = resolve(domain)
+    brand_l = (brand or "").lower()
     rec = {
         "domain": domain, "technique": kind, "resolves": bool(ips),
         "ips": ",".join(ips), "http_status": "", "final_url": "", "title": "",
-        "similarity": 0.0, "has_password": False, "has_card": False,
+        "similarity": 0.0, "has_password": False, "has_card": False, "is_parked": False,
         "mentions_brand": False, "redirects_to_original": False,
         "score": 0, "notes": "", "tls_verified": None,
     }
     if not ips:
         return rec
-    score = 20
+    score = 12
 
     if do_fetch:
         page = fetch(domain)
@@ -274,25 +293,32 @@ def analyze(domain, kind, original_domain, original_feat, brand, do_fetch=True):
                 rec["notes"] = "Orijinale yönleniyor"
                 rec["score"] = 5
                 return rec
+            if host and host != domain:
+                score += 18
+                rec["notes"] = f"Farklı hedefe yönleniyor: {host}"
             f = features(page["html"])
             rec["title"] = f["title"][:120]
             rec["has_password"] = f["has_password"]
             rec["has_card"] = f["has_card"]
-            rec["mentions_brand"] = brand in page["html"].lower()
+            rec["is_parked"] = f["is_parked"]
+            rec["mentions_brand"] = bool(brand_l and brand_l in page["html"].lower())
             if original_feat:
                 rec["similarity"] = similarity(original_feat, f)
                 score += int(rec["similarity"] * 50)
                 if f["title"] and f["title"] == original_feat["title"]:
-                    score += 10
+                    score += 12
             if rec["mentions_brand"]:
-                score += 10
+                score += 14
             if rec["has_password"]:
-                score += 10
+                score += 18
             if rec["has_card"]:
-                score += 10
+                score += 18
+            if rec["is_parked"]:
+                score = max(5, score - 20)
+                rec["notes"] = "Park / satış sayfası görünüyor"
         else:
             rec["notes"] = "DNS var ama web sitesi yanıt vermiyor"
-    if kind in ("homoglyph", "keyword-suffix", "keyword-prefix", "digit-suffix", "omission", "repetition"):
-        score += 5
+    if kind in ("homoglyph", "keyword-suffix", "keyword-prefix", "digit-suffix", "omission", "repetition", "custom-keyword", "typo-keyword", "search-hit", "ad-redirect", "social-bio-link"):
+        score += 8
     rec["score"] = min(score, 100)
     return rec
