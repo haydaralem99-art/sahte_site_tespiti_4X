@@ -1,9 +1,11 @@
 """AegisWatch eklentisi (dw_plus.py) - domain_watch_app.py ile aynı klasöre koyun."""
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import html as html_lib
 import json
 import os
+from pathlib import Path
 import re
 import socket as _s
 import ssl
@@ -73,6 +75,131 @@ def _clean_url(href):
     if p.scheme not in ("http", "https") or not p.hostname or "." not in p.hostname:
         return None
     return f"{p.scheme}://{p.hostname.lower()}{p.path or '/'}" + (f"?{p.query}" if p.query else "")
+
+
+def load_fake_samples(path):
+    p = Path(path)
+    if not p.exists():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def save_fake_samples(path, raw_lines, own_domains=()):
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    existing = load_fake_samples(p)
+    by_key = {}
+    for item in existing:
+        if isinstance(item, dict) and item.get("url"):
+            by_key[item["url"].lower()] = item
+
+    own_set = {str(o).lower().removeprefix("www.") for o in (own_domains or ()) if o}
+    added = 0
+    for line in raw_lines or ():
+        s = str(line or "").strip()
+        if not s or " " in s:
+            continue
+        clean = _clean_url(s) or (s if "://" in s else "http://" + s)
+        h = host_of(clean)
+        if not h or "." not in h or in_own(h, own_set):
+            continue
+        ch = trace(clean)
+        final_u = ch[-1]["url"] if ch else clean
+        final_h = host_of(final_u) or h
+        kind = "fake_redirect" if (final_h and final_h != h) else "fake_site"
+        key = clean.lower()
+        if key not in by_key:
+            added += 1
+        by_key[key] = {
+            "url": clean,
+            "domain": h,
+            "final_url": final_u,
+            "final_domain": final_h,
+            "kind": kind,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+    merged = list(by_key.values())[-500:]
+    p.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+    return merged, added
+
+
+def learned_queries(samples, brand="", depth=2):
+    b = (brand or "").strip().lower()
+    out = []
+    for item in (samples or [])[-80:]:
+        if not isinstance(item, dict):
+            continue
+        for dom in (item.get("domain"), item.get("final_domain")):
+            d = str(dom or "").lower().removeprefix("www.")
+            if not d or "." not in d:
+                continue
+            lbl, _ = dw.split_domain(d)
+            root = re.sub(r"[-_]?[0-9]+$", "", lbl).strip("-_")
+            if root and len(root) >= 2:
+                out.append(f"{root} giriş")
+                out.append(f"{root} güncel adres")
+                if b and b not in root:
+                    out.append(f"{b} {root}")
+        u = str(item.get("final_url") or item.get("url") or "")
+        path_parts = [seg for seg in re.split(r"[/_\-?=&]+", urlparse(u).path.lower()) if len(seg) >= 3 and seg.isalnum()]
+        if b and path_parts:
+            out.append(f"{b} {' '.join(path_parts[:2])}")
+    cap = {1: 8, 2: 18, 3: 32}[max(1, min(3, int(depth)))]
+    return list(dict.fromkeys(q.strip() for q in out if q.strip()))[:cap]
+
+
+def learned_candidates(samples, brand="", own_domains=(), depth=2):
+    b = (brand or "").strip().lower()
+    own_set = {str(o).lower().removeprefix("www.") for o in (own_domains or ()) if o}
+    out = {}
+
+    def add_dom(d):
+        try:
+            nd = dw.normalize_domain(d)
+        except ValueError:
+            return
+        if is_com_domain(nd) and not in_own(nd, own_set):
+            out.setdefault(nd, "learned-fake")
+
+    for item in (samples or [])[-120:]:
+        if not isinstance(item, dict):
+            continue
+        for dom in (item.get("domain"), item.get("final_domain")):
+            d = str(dom or "").lower().removeprefix("www.")
+            if not d or "." not in d:
+                continue
+            add_dom(d)
+            lbl, _ = dw.split_domain(d)
+            m_num = re.match(r"^([a-z0-9-]+?)([0-9]+)$", lbl)
+            if m_num:
+                stem, num_s = m_num.group(1), m_num.group(2)
+                try:
+                    n_val = int(num_s)
+                    for delta in (-1, 1, 2):
+                        if n_val + delta > 0:
+                            add_dom(f"{stem}{n_val + delta}.com")
+                except ValueError:
+                    pass
+            m_sep = re.match(r"^([a-z0-9]+)[-_]([a-z0-9-]+)$", lbl)
+            if m_sep:
+                left, right = m_sep.group(1), m_sep.group(2)
+                add_dom(f"{left}{right}.com")
+                add_dom(f"{right}-{left}.com")
+                if b and b not in lbl:
+                    add_dom(f"{b}-{right}.com")
+                    add_dom(f"{b}{right}.com")
+                    add_dom(f"{right}-{b}.com")
+            if b and b not in lbl and len(lbl) >= 2:
+                add_dom(f"{b}-{lbl}.com")
+                add_dom(f"{b}{lbl}.com")
+
+    cap = {1: 150, 2: 400, 3: 800}[max(1, min(3, int(depth)))]
+    return dict(list(out.items())[:cap])
 
 
 def trace(url, max_hops=8, timeout=6, allow_private=False):
@@ -149,7 +276,7 @@ def judge(chain, own):
     }
 
 
-def verify_hit(hit, own, brand=None):
+def verify_hit(hit, own, brand=None, saved_domains=None):
     ch = trace(hit["url"])
     j = judge(ch, own)
     hit["chain"] = [f'{c["how"]}: {c["url"]}' for c in ch]
@@ -157,6 +284,8 @@ def verify_hit(hit, own, brand=None):
     hit["final_url"] = ch[-1]["url"] if ch else hit["url"]
     b = (brand or "").lower()
     target_dom = hit["final_domain"] or j["start"]
+    saved_set = {str(d).lower().removeprefix("www.") for d in (saved_domains or ()) if d}
+    matched_saved = bool((j["start"] and j["start"] in saved_set) or (target_dom and target_dom in saved_set))
     combined = f"{hit.get('title', '')} {hit.get('url', '')} {hit['final_url']} {target_dom}".lower()
     has_brand = bool(b and b in combined)
     has_lure = bool(_LURE_RX.search(combined))
@@ -178,6 +307,13 @@ def verify_hit(hit, own, brand=None):
             risk=5,
             label="ORİJİNAL SİTEYE YÖNLENİYOR",
             reason=f"{j['start']} -> {target_dom} (resmi site).",
+        )
+    elif matched_saved and not j["final_trusted"]:
+        hit.update(
+            status="danger",
+            risk=96,
+            label="KAYITLI SAHTE ÖRNEK / BENZERİ",
+            reason=f"Önceden kaydedilen sahte site/yönlendirme kalıbıyla eşleşti: {j['start']} -> {target_dom} ({hit['final_url']}).",
         )
     elif redirected_away and (has_brand or has_lure):
         hit.update(
@@ -470,7 +606,7 @@ def source_summary(hits):
     )
 
 
-def build_targeted_queries(keywords, brand="", domain="", depth=2):
+def build_targeted_queries(keywords, brand="", domain="", depth=2, extra_queries=()):
     brand_clean = (brand or "").strip().lower()
     dom_clean = (domain or "").strip().lower()
     base_terms = []
@@ -486,7 +622,7 @@ def build_targeted_queries(keywords, brand="", domain="", depth=2):
             base_terms.append(f"{brand_clean} {k}")
 
     tpl = TEMPLATES[:4] if depth == 1 else TEMPLATES if depth == 2 else TEMPLATES + EXTRA_TEMPLATES
-    cap = {1: 24, 2: 68, 3: 120}[depth]
+    cap = {1: 28, 2: 76, 3: 135}[depth]
     queries = []
     for term in dict.fromkeys(base_terms):
         for t in tpl:
@@ -494,13 +630,19 @@ def build_targeted_queries(keywords, brand="", domain="", depth=2):
             if dom_clean:
                 q = f"{q} -site:{dom_clean}"
             queries.append(q)
+    for eq in extra_queries or ():
+        q = re.sub(r"\s+", " ", str(eq or "").strip())
+        if q:
+            if dom_clean and f"-site:{dom_clean}" not in q:
+                q = f"{q} -site:{dom_clean}"
+            queries.append(q)
     return list(dict.fromkeys(queries))[:cap]
 
 
-def search_all(keywords, fallback, per_query=10, depth=2, brand="", domain=""):
+def search_all(keywords, fallback, per_query=10, depth=2, brand="", domain="", extra_queries=()):
     depth = max(1, min(3, int(depth)))
     pages = {1: 1, 2: 1, 3: 2}[depth]
-    queries = build_targeted_queries(keywords, brand=brand, domain=domain, depth=depth)
+    queries = build_targeted_queries(keywords, brand=brand, domain=domain, depth=depth, extra_queries=extra_queries)
     tasks = [(q, p) for q in queries for p in range(pages)]
 
     def one(task):
