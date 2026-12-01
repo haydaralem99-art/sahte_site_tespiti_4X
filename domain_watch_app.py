@@ -36,6 +36,7 @@ def _reports_dir():
 
 REPORTS = _reports_dir()
 REPORTED = REPORTS / "reported.json"
+FAKE_SAMPLES_FILE = REPORTS / "fake_samples.json"
 OK_DOM = re.compile(r"(?=.{3,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 KW, HITS = [], {}
@@ -281,6 +282,9 @@ def enrich(r):
             why.append(f"{age} gün önce kayıtlanmış (yeni)")
         else:
             why.append(f"{age} gün önce kayıtlanmış")
+    if r.get("technique") == "learned-fake":
+        s += 22
+        why.append("Kaydedilmiş sahte site/yönlendirme örneklerinden türetildi")
     if r.get("technique") == "ct-log":
         why.append("Marka adıyla sertifika alınmış")
     if r.get("technique") == "search-hit":
@@ -357,7 +361,7 @@ JOBS = {}
 SCAN_LOCK = threading.Lock()
 
 
-def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), official_tg="", official_x=""):
+def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), official_tg="", official_x="", fake_samples_raw=()):
     job = JOBS[jid]
     if not SCAN_LOCK.acquire(blocking=False):
         job.update(status="error", error="Başka bir tarama sürüyor. Bitmesini bekleyin.")
@@ -365,6 +369,16 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
     try:
         domain = dw.normalize_domain(url).removeprefix("www.")
         brand, tld = dw.split_domain(domain)
+        own = {domain} | set(own_extra)
+
+        samples_all, samples_added = dp.save_fake_samples(FAKE_SAMPLES_FILE, fake_samples_raw, own_domains=own)
+        saved_doms = {
+            str(item.get(k) or "").lower().removeprefix("www.")
+            for item in samples_all
+            for k in ("domain", "final_domain")
+            if item.get(k)
+        }
+        extra_q = dp.learned_queries(samples_all, brand=brand, depth=depth)
 
         KW[:] = sorted({w for k in keywords for w in k.lower().split() if len(w) >= 3} | {k.lower() for k in keywords})
         HITS.clear()
@@ -372,8 +386,7 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
         page = dw.fetch(domain)
         orig_feat = dw.features(page["html"]) if page else None
         orig_host = (urlparse(page["final_url"]).hostname or domain).removeprefix("www.") if page else domain
-
-        own = {domain, orig_host} | set(own_extra)
+        own.add(orig_host)
 
         job.update(stage="Telegram, X (Twitter) ve reklam kanallarında taklit hesaplar taranıyor")
         social_res = sw.scan_social_and_ads(
@@ -388,7 +401,7 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
         social_accounts = social_res["social_accounts"]
 
         search_hits = []
-        if keywords or brand or social_res["extra_web_hits"]:
+        if keywords or brand or social_res["extra_web_hits"] or extra_q:
             effective_kws = list(keywords) if keywords else [brand]
             job.update(stage="Arama sonuçları, sponsor reklamlar ve yönlendirmeler taranıyor")
 
@@ -397,11 +410,11 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
                 c["keyword"] = h.get("keyword", "")
                 c["listed"] = h.get("listed", False)
                 try:
-                    return dp.verify_hit(c, own, brand)
+                    return dp.verify_hit(c, own, brand, saved_domains=saved_doms)
                 except Exception:
                     return c
 
-            hits = dp.search_all(effective_kws, search_keyword_live, depth=depth, brand=brand, domain=domain)
+            hits = dp.search_all(effective_kws, search_keyword_live, depth=depth, brand=brand, domain=domain, extra_queries=extra_q)
             seen_urls = {h["url"] for h in hits}
             for eh in social_res["extra_web_hits"]:
                 u = _clean_search_url(eh.get("url", ""))
@@ -438,7 +451,7 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
                 c = classify_search_hit({"title": clean_u, "url": clean_u, "source": "tarayici"}, brand, own, domain)
                 c["keyword"] = "elle"
                 try:
-                    return dp.verify_hit(c, own, brand)
+                    return dp.verify_hit(c, own, brand, saved_domains=saved_doms)
                 except Exception:
                     return c
 
@@ -453,6 +466,8 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
 
         hit_cands = dp.hits_to_candidates(search_hits, brand, own)
         cands = {d: k for d, k in dw.generate_candidates(domain, extra_tlds=["com"]).items() if dp.is_com_domain(d)}
+        for d, k in dp.learned_candidates(samples_all, brand=brand, own_domains=own, depth=depth).items():
+            cands.setdefault(d, k)
         for d, k in dp.keyword_candidates(domain, keywords, depth).items():
             if dp.is_com_domain(d):
                 cands.setdefault(d, k)
@@ -482,7 +497,13 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
         ipmap = dp.dns_sweep(cands, on_progress=lambda d, t: job.update(done=d, total=t))
         clusters = dp.cluster(ipmap)
         cands = {d: k for d, k in cands.items() if ipmap.get(d) and dp.is_com_domain(d)}
-        stats = {"candidates": n_cands, "dns_live": len(cands), "depth": depth}
+        stats = {
+            "candidates": n_cands,
+            "dns_live": len(cands),
+            "depth": depth,
+            "saved_samples": len(samples_all),
+            "added_samples": samples_added,
+        }
 
         job.update(stage="Sahte domain adayları taranıyor", total=len(cands), done=0)
         results = []
@@ -626,10 +647,10 @@ summary{cursor:pointer;font-weight:600;color:var(--gold)}
    <span class="mark" aria-hidden="true"></span>
    <div>
     <h1>Sahte Domain, Sosyal Medya &amp; Yönlendirme Taraması</h1>
-    <p class="sub">Orijinal site, resmi Telegram ve X (Twitter) hesapları üzerinden taklit siteleri, sahte sosyal hesapları, sahte yönlendirmeleri ve sponsorlu reklam tuzaklarını saptar.</p>
+    <p class="sub">Orijinal site, resmi Telegram ve X (Twitter) hesapları ile kaydedilmiş sahte site/yönlendirme örnekleri üzerinden benzer adresleri ve yönlendirmeleri saptar.</p>
    </div>
   </div>
-  <span class="pill">AegisWatch · v1.8</span>
+  <span class="pill">AegisWatch · v1.9</span>
  </div>
 
  <form id="f">
@@ -662,7 +683,13 @@ summary{cursor:pointer;font-weight:600;color:var(--gold)}
   <div>
    <label for="kw">Site hakkında aranacak anahtar kelimeler</label>
    <input id="kw" type="text" placeholder="site giriş, site giriş güncel, site giriş adresi" autocomplete="off">
-   <div class="hint">Virgülle ayırın; site adıyla birleştirilerek taklit domainler, sahte Telegram/X hesapları, sahte yönlendirmeler ve sponsorlu reklamlar taranır.</div>
+   <div class="hint">Virgülle ayırın; site adıyla ve kayıtlı sahte örneklerle birleştirilerek taranır.</div>
+  </div>
+
+  <div>
+   <label for="fakesamples">Sahte site / sahte yönlendirme örnekleri (kalıcı kaydedilir)</label>
+   <textarea id="fakesamples" rows="4" placeholder="Daha önce saptadığınız sahte siteleri veya sahte yönlendirme yapan linkleri buraya yapıştırın (her satıra bir link)&#10;https://sahte-site1.com/giris&#10;https://yonlendirme-ornegi.com/tıkla"></textarea>
+   <div class="hint">Bu alana yapıştırdığınız örnekler kalıcı hafızaya kaydedilir; sonraki taramalarda bunlara benzer yeni adresler ve yönlendirmeler otomatik aranır.</div>
   </div>
 
   <div class="grid2">
@@ -775,9 +802,10 @@ $('#f').onsubmit=async e=>{
  if(!url){msg('Lütfen orijinal sitenin adresini girin (örneğin https://site.com).');return}
  msg('');$('#go').disabled=true;$('#out').hidden=true;$('#social-sec').hidden=true;$('#search-sec').hidden=true;$('#rp').hidden=true;
  $('#prog').hidden=false;$('#stage').textContent='Başlatılıyor';$('#cnt').textContent='';$('#bar i').style.width='0';
- const r=await fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url,keywords:$('#kw').value,own:$('#own').value,official_tg:$('#tg').value,official_x:$('#tw').value,fetch_pages:$('#fp').checked,depth:$('#depth').value,manual:$('#manualurls').value})});
+ const r=await fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url,keywords:$('#kw').value,own:$('#own').value,official_tg:$('#tg').value,official_x:$('#tw').value,fake_samples:$('#fakesamples').value,fetch_pages:$('#fp').checked,depth:$('#depth').value,manual:$('#manualurls').value})});
  const j=await r.json();
  if(!r.ok){msg(j.error);$('#go').disabled=false;$('#prog').hidden=true;return}
+ $('#fakesamples').value='';
  job=j.id;poll();
 };
 async function poll(){
@@ -795,7 +823,7 @@ async function poll(){
  const offTg=(j.official_social?.telegram||[]).map(h=>'@'+h).join(', ');
  const offTw=(j.official_social?.twitter||[]).map(h=>'@'+h).join(', ');
  $('#orig').innerHTML='Hedef: <strong>'+esc(j.original.domain)+'</strong>'+(offTg?' · Resmi TG: <strong>'+esc(offTg)+'</strong>':'')+(offTw?' · Resmi X: <strong>'+esc(offTw)+'</strong>':'');
- $('#engine').innerHTML='Arama Motoru: <strong>'+(j.search_engine||'Bing / DDG / Yahoo')+'</strong>'+(j.stats?' · Üretilen aday: <strong>'+j.stats.candidates+'</strong> · DNS canlı: <strong>'+j.stats.dns_live+'</strong>':'');
+ $('#engine').innerHTML='Arama Motoru: <strong>'+(j.search_engine||'Bing / DDG / Yahoo')+'</strong>'+(j.stats?' · Kayıtlı örnek: <strong>'+j.stats.saved_samples+'</strong> · Üretilen aday: <strong>'+j.stats.candidates+'</strong> · DNS canlı: <strong>'+j.stats.dns_live+'</strong>':'');
  renderStats();renderSocial();renderSearch();render();$('#out').hidden=false;$('#out').scrollIntoView({behavior:'smooth'});
 }
 function chainHtml(x){
@@ -947,6 +975,7 @@ class Handler(BaseHTTPRequestHandler):
             kws = [k for k in kws if k][:20]
             official_tg = str(data.get("official_tg", "")).strip()[:500]
             official_x = str(data.get("official_x", "")).strip()[:500]
+            fake_samples_raw = [ln.strip() for ln in str(data.get("fake_samples", "")).splitlines()[:200] if ln.strip()]
             manual = []
             for ln in str(data.get("manual", "")).splitlines()[:300]:
                 ln = ln.strip()
@@ -974,7 +1003,7 @@ class Handler(BaseHTTPRequestHandler):
         JOBS[jid] = {"id": jid, "status": "running", "stage": "Başlatılıyor", "total": 0, "done": 0}
         threading.Thread(
             target=run_job,
-            args=(jid, url, kws, bool(data.get("fetch_pages", True)), own, depth, manual, official_tg, official_x),
+            args=(jid, url, kws, bool(data.get("fetch_pages", True)), own, depth, manual, official_tg, official_x, fake_samples_raw),
             daemon=True,
         ).start()
         self.send(json.dumps({"id": jid}))
