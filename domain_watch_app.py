@@ -270,6 +270,7 @@ def enrich(r):
     why, s = [], r["score"]
     if r.get("redirects_to_original"):
         r["why"], r["why_text"] = ["Orijinale yönleniyor"], "Orijinale yönleniyor"
+        r["intel_class"] = "Güvenilir / Marka Dışı"
         return
     age = rdap_age(r["domain"]) if r.get("_rdap") else None
     r["age_days"] = age
@@ -316,7 +317,12 @@ def enrich(r):
         why.append(f"Anahtar kelimelerden {h} tanesi sayfada geçiyor")
     if not r.get("http_status"):
         why.append("Sayfa yanıt vermiyor")
-    r["score"], r["why"], r["why_text"] = min(s, 100), why, "; ".join(why)
+    final_sc = min(s, 100)
+    r["score"], r["why"], r["why_text"] = final_sc, why, "; ".join(why)
+    r["intel_class"] = (
+        "Kanıtlanmış / Yüksek Riskli" if final_sc >= 60
+        else ("İncelenmesi Gereken" if final_sc >= 25 else "Güvenilir / Marka Dışı")
+    )
 
 
 def safe_enrich(r):
@@ -556,7 +562,7 @@ CSV_FIELDS = [
 ]
 
 PAGE = r"""<!doctype html><html lang="tr"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>Sahte Domain, Sosyal Medya &amp; Yönlendirme Taraması</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Sahte Domain, Sosyal Medya &amp; Yönlendirme İstihbaratı</title>
 <style>
 :root{--bg:#080b0f;--panel:#0e131b;--panel-2:#151c28;--line:rgba(226,232,240,.11);--line-gold:rgba(212,175,106,.34);
 --ink:#f2f5fa;--mute:#9aa7ba;--gold:#d4af6a;--gold-soft:rgba(212,175,106,.13);--red:#ef6a57;--red-bg:rgba(239,106,87,.16);
@@ -614,10 +620,12 @@ select{font:inherit;font-size:.98rem;padding:11px 14px;border-radius:10px;border
 .card.warning{border-left-color:var(--amber)}.card.safe{border-left-color:var(--green)}
 .ch{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}
 .src{color:var(--mute);font-size:.82rem;border:1px solid var(--line);border-radius:6px;padding:2px 9px}
+.icls{color:var(--gold);font-size:.8rem;background:var(--gold-soft);border:1px solid var(--line-gold);border-radius:6px;padding:2px 9px;font-weight:600}
 .plat{font-size:.8rem;font-weight:700;border-radius:6px;padding:2px 10px;background:var(--blue-bg);color:var(--blue);border:1px solid rgba(90,169,255,.35)}
 .risk{margin-left:auto;font-weight:700;font-size:.95rem;color:var(--mute)}
 .card h3{margin:0 0 4px;font-size:1.15rem;font-weight:600;word-break:break-all}
 .why{margin:10px 0 0;font-size:1rem;color:#d9e1ee}
+.evlist{margin:10px 0 0;padding-left:18px;color:var(--mute);font-size:.9rem}
 .chain{list-style:none;margin:14px 0 0;padding:12px 16px;display:grid;gap:8px;background:var(--bg);border:1px solid var(--line);border-radius:10px}
 .chain li{display:flex;gap:12px;align-items:baseline;font:.86rem ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;word-break:break-all}
 .how{flex:none;background:var(--panel-2);border:1px solid var(--line-gold);border-radius:6px;padding:1px 9px;color:var(--gold);font-size:.74rem}
@@ -646,11 +654,11 @@ summary{cursor:pointer;font-weight:600;color:var(--gold)}
   <div class="brand">
    <span class="mark" aria-hidden="true"></span>
    <div>
-    <h1>Sahte Domain, Sosyal Medya &amp; Yönlendirme Taraması</h1>
-    <p class="sub">Orijinal site, resmi Telegram ve X (Twitter) hesapları ile kaydedilmiş sahte site/yönlendirme örnekleri üzerinden benzer adresleri ve yönlendirmeleri saptar.</p>
+    <h1>Sahte Domain, Sosyal Medya &amp; Yönlendirme İstihbaratı</h1>
+    <p class="sub">Adım 1: Yönlendirme rotası, hedef değişimi, marka ilişkisi ve kanıt sınıfıyla taklit siteleri ve sahte yönlendirmeleri analiz eder.</p>
    </div>
   </div>
-  <span class="pill">AegisWatch · v1.9</span>
+  <span class="pill">AegisWatch · v2.0-step1</span>
  </div>
 
  <form id="f">
@@ -744,7 +752,7 @@ summary{cursor:pointer;font-weight:600;color:var(--gold)}
 
   <div id="search-sec" hidden>
    <div class="sechead">
-    <h2>Arama sonuçları, sponsor reklamlar ve yönlendirme kontrolü <span class="t" id="sct"></span></h2>
+    <h2>Arama sonuçları, sponsor reklamlar ve yönlendirme istihbaratı <span class="t" id="sct"></span></h2>
     <select id="sf">
      <option value="all">Tüm sonuçlar</option>
      <option value="danger">Yalnızca tehlikeli</option>
@@ -830,6 +838,10 @@ function chainHtml(x){
  if(!x.chain||x.chain.length<2)return '';
  return '<ol class="chain">'+x.chain.map(s=>{const i=s.indexOf(': ');return '<li><span class="how">'+esc(s.slice(0,i))+'</span><span>'+esc(s.slice(i+2))+'</span></li>'}).join('')+'</ol>';
 }
+function evHtml(x){
+ if(!x.evidence||!x.evidence.length)return '';
+ return '<ul class="evlist">'+x.evidence.map(e=>'<li>'+esc(e)+'</li>').join('')+'</ul>';
+}
 function renderStats(){
  const ok=r=>!r.redirects_to_original;
  const hi=rows.filter(r=>r.score>=60&&ok(r)).length;
@@ -863,11 +875,12 @@ function renderSearch(){
   const targetUrl=x.final_url||x.url||'';
   const targetDom=x.final_domain||x.domain||'';
   return `<article class="card ${esc(x.status)}">
-   <div class="ch"><span class="tag ${esc(x.status)}">${esc(x.label)}</span><span class="src">${esc(x.source||'web')}</span><span class="risk">Risk ${esc(x.risk)}</span></div>
+   <div class="ch"><span class="tag ${esc(x.status)}">${esc(x.label)}</span>${x.intel_class?'<span class="icls">'+esc(x.intel_class)+'</span>':''}<span class="src">${esc(x.source||'web')}</span><span class="risk">Risk ${esc(x.risk)}</span></div>
    <h3>${esc(targetDom||targetUrl)}</h3>
    <div class="dom">Bağlantı: ${esc(targetUrl)}</div>
    ${x.url&&x.final_url&&x.url!==x.final_url?'<div class="dom">İlk adres: '+esc(x.url)+' &rarr; Hedef: '+esc(x.final_url)+'</div>':''}
-   <p class="why">${esc(x.reason)}</p>${chainHtml(x)}
+   ${x.target_brand?'<div class="t" style="margin-top:6px">Taklit/hedef marka: <strong>'+esc(x.target_brand)+'</strong>'+(x.redirected_host?' · Yönlenilen domain: <strong>'+esc(x.redirected_host)+'</strong>':'')+(typeof x.hops==='number'?' · Adım: <strong>'+x.hops+'</strong>':'')+'</div>':''}
+   <p class="why">${esc(x.reason)}</p>${evHtml(x)}${chainHtml(x)}
    <div class="t" style="margin-top:10px">Sorgu: ${esc(x.keyword||'-')}</div></article>`;
  }).join('')||'<p class="t">Bu filtreyle eşleşen sonuç yok.</p>';
 }
@@ -879,7 +892,7 @@ function render(){
  $('#sum').textContent=v.length?`Sahte domain adayları (${v.length})`:'Sahte domain adayları (0)';
  $('#rows').innerHTML=v.map(r=>`<tr>
   <td><span class="rk" style="--c:${col(r.score)}">${r.score}</span></td>
-  <td><span class="dom">${esc(r.domain)}</span>${r.new?'<span class="new">yeni</span>':''}${r.final_url?'<div class="t">'+esc(r.final_url)+'</div>':''}${r.has_password?'<div class="t">şifre formu tespit edildi</div>':''}</td>
+  <td><span class="dom">${esc(r.domain)}</span>${r.new?'<span class="new">yeni</span>':''}${r.intel_class?'<div class="t">'+esc(r.intel_class)+'</div>':''}${r.final_url?'<div class="t">'+esc(r.final_url)+'</div>':''}${r.has_password?'<div class="t">şifre formu tespit edildi</div>':''}</td>
   <td class="t">${esc(r.technique)}</td>
   <td>${((r.similarity||0)*100).toFixed(0)}%</td>
   <td class="t">${(r.why||[]).map(esc).join('<br>')||esc(r.notes)}${r.title?'<br><i>'+esc(r.title)+'</i>':''}</td>
