@@ -1,6 +1,7 @@
 """AegisWatch eklentisi (dw_plus.py) - domain_watch_app.py ile aynı klasöre koyun."""
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
+import html as html_lib
 import json
 import os
 import re
@@ -9,7 +10,7 @@ import ssl
 import threading
 import time
 from urllib.error import HTTPError
-from urllib.parse import quote, quote_plus, urljoin, urlparse
+from urllib.parse import parse_qs, quote, quote_plus, unquote, urljoin, urlparse
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener, urlopen
 
 import domain_watch as dw
@@ -42,15 +43,43 @@ _LURE_RX = re.compile(
 )
 
 
+def is_com_domain(d):
+    h = str(d or "").strip().lower().removeprefix("www.")
+    return bool(h) and h.endswith(".com")
+
+
 def host_of(url):
-    return (urlparse(url).hostname or "").lower().removeprefix("www.")
+    return (urlparse(url if "://" in str(url) else "https://" + str(url)).hostname or "").lower().removeprefix("www.")
 
 
 def in_own(host, own):
     return any(host == o or host.endswith("." + o) for o in own)
 
 
+def _clean_url(href):
+    if not href:
+        return None
+    href = html_lib.unescape(str(href).strip())
+    if "uddg=" in href:
+        qs = parse_qs(urlparse(href).query)
+        if "uddg" in qs:
+            href = unquote(qs["uddg"][0])
+    elif "/RU=" in href:
+        try:
+            href = unquote(href.split("/RU=")[1].split("/RK=")[0])
+        except Exception:
+            return None
+    p = urlparse(href if "://" in href else "https://" + href)
+    if p.scheme not in ("http", "https") or not p.hostname or "." not in p.hostname:
+        return None
+    return f"{p.scheme}://{p.hostname.lower()}{p.path or '/'}" + (f"?{p.query}" if p.query else "")
+
+
 def trace(url, max_hops=8, timeout=6, allow_private=False):
+    clean = _clean_url(url)
+    if not clean:
+        return [{"url": str(url), "host": host_of(url), "how": "invalid"}]
+    url = clean
     chain, seen, how = [], set(), "start"
     for _ in range(max_hops):
         p = urlparse(url)
@@ -82,7 +111,7 @@ def trace(url, max_hops=8, timeout=6, allow_private=False):
         except HTTPError as e:
             loc = e.headers.get("Location")
             if 300 <= e.code < 400 and loc:
-                nxt, how = urljoin(url, loc), f"http{e.code}"
+                nxt, how = _clean_url(urljoin(url, loc)) or urljoin(url, loc), f"http{e.code}"
             else:
                 try:
                     body = e.read(80_000).decode("utf-8", "replace")
@@ -94,14 +123,14 @@ def trace(url, max_hops=8, timeout=6, allow_private=False):
         if not nxt:
             m = _META.search(body)
             if m:
-                nxt, how = urljoin(url, m.group(1)), "meta"
+                nxt, how = _clean_url(urljoin(url, m.group(1))) or urljoin(url, m.group(1)), "meta"
             else:
                 for rx in _JS:
                     m = rx.search(body)
                     if m:
-                        nxt, how = urljoin(url, m.group(1)), "js"
+                        nxt, how = _clean_url(urljoin(url, m.group(1))) or urljoin(url, m.group(1)), "js"
                         break
-        if not nxt:
+        if not nxt or nxt == url:
             break
         url = nxt
     return chain
@@ -124,10 +153,11 @@ def verify_hit(hit, own, brand=None):
     ch = trace(hit["url"])
     j = judge(ch, own)
     hit["chain"] = [f'{c["how"]}: {c["url"]}' for c in ch]
-    hit["final_domain"] = j["final"]
-    hit["final_url"] = ch[-1]["url"]
+    hit["final_domain"] = j["final"] or host_of(hit["url"])
+    hit["final_url"] = ch[-1]["url"] if ch else hit["url"]
     b = (brand or "").lower()
-    combined = f"{hit.get('title', '')} {hit.get('url', '')} {j['final']}".lower()
+    target_dom = hit["final_domain"] or j["start"]
+    combined = f"{hit.get('title', '')} {hit.get('url', '')} {hit['final_url']} {target_dom}".lower()
     brand_or_lure = bool((b and b in combined) or _LURE_RX.search(combined))
     src = str(hit.get("source", ""))
     is_ad = src.endswith("-reklam")
@@ -137,54 +167,54 @@ def verify_hit(hit, own, brand=None):
         hit.update(
             status="danger",
             risk=95,
-            label="GÜVENİLİR GÖRÜNÜP BAŞKA SİTEYE YÖNLENDİRİYOR",
-            reason=f"{j['start']} adresi {j['hops']} adımda {j['final']} adresine gidiyor.",
+            label="SAHTE YÖNLENDİRME",
+            reason=f"{j['start']} -> {target_dom} ({hit['final_url']}) yönlendirmesi tespit edildi.",
         )
     elif not j["start_trusted"] and j["final_trusted"] and j["hops"]:
         hit.update(
             status="safe",
             risk=5,
             label="ORİJİNAL SİTEYE YÖNLENİYOR",
-            reason=f"{j['start']} -> {j['final']} (resmi adres).",
+            reason=f"{j['start']} -> {target_dom} (resmi site).",
         )
     elif is_social_bio and not j["final_trusted"]:
         hit.update(
             status="danger",
             risk=94,
-            label="SAHTE SOSYAL MEDYA YÖNLENDİRME LİNKİ",
-            reason=f"Sahte Telegram hesabından çıkan bağlantı '{j['final'] or j['start']}' adresine yönlendiriyor.",
+            label="SAHTE SOSYAL YÖNLENDİRME",
+            reason=f"Sahte Telegram hesabından çıkan link {target_dom} ({hit['final_url']}) adresine gidiyor.",
         )
     elif is_ad and not j["final_trusted"]:
         hit.update(
             status="danger",
             risk=92,
-            label="SAHTE / ŞÜPHELİ SPONSOR REKLAM YÖNLENDİRMESİ",
-            reason=f"Sponsorlu/reklam sonucu '{j['start']}' üzerinden '{j['final']}' adresine yönleniyor.",
+            label="SAHTE SPONSOR REKLAM HEDEFİ",
+            reason=f"Sponsorlu reklam {target_dom} ({hit['final_url']}) adresine yönleniyor.",
         )
     elif b and j["start"] != j["final"] and not j["final_trusted"] and b in j["final"]:
         hit.update(
             status="danger",
             risk=90,
-            label="YÖNLENDİRME HEDEFİ MARKA TAKLİDİ",
-            reason=f"{j['start']} bağlantısı {j['hops']} adımda marka taklidi görünen {j['final']} adresine gidiyor.",
+            label="SAHTE YÖNLENDİRME HEDEFİ",
+            reason=f"{j['start']} bağlantısı marka taklidi {target_dom} ({hit['final_url']}) adresine yönleniyor.",
         )
     elif j["start"] != j["final"] and not j["final_trusted"]:
         if brand_or_lure:
             hit["risk"] = max(hit.get("risk", 0), 78)
             hit["status"] = "danger"
-            hit["label"] = "ŞÜPHELİ YÖNLENDİRME ZİNCİRİ"
-            hit["reason"] += f" {j['start']} üzerinden {j['final']} adresine yönleniyor."
+            hit["label"] = "ŞÜPHELİ YÖNLENDİRME"
+            hit["reason"] = f"{j['start']} -> {target_dom} ({hit['final_url']}) yönlendirmesi bulundu."
         else:
             hit["risk"] = max(hit.get("risk", 0), 42)
             hit["status"] = "warning"
-            hit["label"] = "DIŞ HEDEF YÖNLENDİRMESİ"
-            hit["reason"] += f" {j['start']} -> {j['final']} yönlendirmesi tespit edildi."
+            hit["label"] = "DIŞ YÖNLENDİRME"
+            hit["reason"] = f"{j['start']} -> {target_dom} ({hit['final_url']}) yönlendirmesi bulundu."
     if hit.get("listed") and not j["final_trusted"]:
         hit.update(
             status="danger",
             risk=max(hit.get("risk", 0), 92),
-            label="TEHDİT AKIŞINDA LİSTELİ",
-            reason=f"{hit.get('source')} oltalama listesinde yer alıyor ({j['final'] or j['start']}).",
+            label="TEHDİT LİSTESİNDEKİ SİTE",
+            reason=f"{hit.get('source')} listesinde kayıtlı adres: {target_dom} ({hit['final_url']}).",
         )
     return hit
 
@@ -207,7 +237,7 @@ def _resolve2(d):
 
 
 def dns_sweep(domains, workers=48, retries=2, on_progress=None):
-    uniq = list(dict.fromkeys(domains))
+    uniq = [d for d in dict.fromkeys(domains) if is_com_domain(d)]
     todo, res, total = uniq, {}, len(uniq)
     for attempt in range(retries + 1):
         w, retry = max(8, workers // (attempt + 1)), []
@@ -233,6 +263,8 @@ def dns_sweep(domains, workers=48, retries=2, on_progress=None):
 def cluster(ipmap, min_size=3, parked_size=25):
     by = defaultdict(list)
     for d, ips in ipmap.items():
+        if not is_com_domain(d):
+            continue
         for ip in ips:
             by[ip].append(d)
     return {ip: ds for ip, ds in by.items() if len(ds) >= min_size}
@@ -245,10 +277,10 @@ def apply_cluster_signals(results, clusters, parked_size=25):
             if not ds:
                 continue
             if len(ds) >= parked_size:
-                r.setdefault("why", []).append(f"{ip} adresinde {len(ds)} domain var (park/toplu barındırma olabilir)")
+                r.setdefault("why", []).append(f"{ip} adresinde {len(ds)} .com domain var (park/toplu barındırma olabilir)")
             else:
                 r["score"] = min(100, r["score"] + 12)
-                r.setdefault("why", []).append(f"Aynı IP'de ({ip}) {len(ds)} benzer domain: " + ", ".join(sorted(ds)[:4]))
+                r.setdefault("why", []).append(f"Aynı IP'de ({ip}) {len(ds)} benzer .com domain: " + ", ".join(sorted(ds)[:4]))
             r["why_text"] = "; ".join(r["why"])
             break
 
@@ -258,16 +290,16 @@ def is_parked(html):
 
 
 TEMPLATES = [
-    "{k}", "{k} giriş", "{k} resmi site", "{k} müşteri hizmetleri",
-    "{k} kampanya", "{k} indir", "{k} telefon", "{k} indirim",
+    "{k} .com", "{k} giriş .com", "{k} resmi site .com", "{k} müşteri hizmetleri .com",
+    "{k} kampanya .com", "{k} indir .com", "{k} telefon .com", "{k} indirim .com",
 ]
 EXTRA_TEMPLATES = [
-    "{k} güncel giriş", "{k} yeni adres", "{k} üye ol", "{k} şifre yenileme",
-    "{k} apk indir", "{k} whatsapp hattı", "{k} resmi giriş sayfası", "{k} sponsorlu giriş",
+    "{k} güncel giriş .com", "{k} yeni adres .com", "{k} üye ol .com", "{k} şifre yenileme .com",
+    "{k} apk indir .com", "{k} whatsapp hattı .com", "{k} resmi giriş sayfası .com", "{k} sponsorlu giriş .com",
 ]
 
 _NEXT, _LOCK = {}, threading.Lock()
-GAP = {"Brave": 1.1, "Serper/Google": 0.25, "SearXNG": 0.4, "Mojeek": 1.1, "fallback": 1.6}
+GAP = {"Brave": 1.1, "Serper/Google": 0.25, "SearXNG": 0.4, "Mojeek": 1.1, "Bing": 0.9, "Yahoo": 1.0, "fallback": 1.4}
 
 
 def _throttle(name, gap):
@@ -291,6 +323,23 @@ def _get_json(url, headers=None, data=None, timeout=12, retries=1):
     return None
 
 
+def _get_html(url, timeout=10):
+    try:
+        req = Request(
+            url,
+            headers={
+                "User-Agent": dw.UA,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
+            },
+        )
+        with urlopen(req, timeout=timeout) as r:
+            raw = r.read(1_500_000)
+            return raw.decode(r.headers.get_content_charset() or "utf-8", "replace")
+    except Exception:
+        return ""
+
+
 def brave(q, n=20, page=0):
     key = os.environ.get("BRAVE_API_KEY", "").strip()
     if not key:
@@ -300,9 +349,9 @@ def brave(q, n=20, page=0):
         {"X-Subscription-Token": key, "Accept": "application/json"},
     )
     return [
-        {"title": x.get("title", ""), "url": x["url"], "source": "brave"}
+        {"title": x.get("title", ""), "url": _clean_url(x.get("url", "")), "source": "brave"}
         for x in ((d or {}).get("web", {}).get("results") or [])
-        if x.get("url")
+        if _clean_url(x.get("url", ""))
     ]
 
 
@@ -316,14 +365,14 @@ def serper(q, n=20, page=0):
         json.dumps({"q": q, "gl": "tr", "hl": "tr", "num": n, "page": page + 1}).encode(),
     )
     out = [
-        {"title": x.get("title", ""), "url": x.get("link", ""), "source": "serper"}
+        {"title": x.get("title", ""), "url": _clean_url(x.get("link", "")), "source": "serper"}
         for x in (d or {}).get("organic", [])
-        if x.get("link")
+        if _clean_url(x.get("link", ""))
     ]
     out += [
-        {"title": x.get("title", ""), "url": x.get("link", ""), "source": "serper-reklam"}
+        {"title": x.get("title", ""), "url": _clean_url(x.get("link", "")), "source": "serper-reklam"}
         for x in (d or {}).get("ads", [])
-        if x.get("link")
+        if _clean_url(x.get("link", ""))
     ]
     return out
 
@@ -333,11 +382,12 @@ def searxng(q, n=20, page=0):
     if not base:
         return None
     d = _get_json(f"{base}/search?q={quote_plus(q)}&format=json&language=tr-TR&pageno={page + 1}")
-    return [
-        {"title": x.get("title", ""), "url": x["url"], "source": "searxng"}
-        for x in ((d or {}).get("results") or [])
-        if x.get("url")
-    ][:n]
+    out = []
+    for x in ((d or {}).get("results") or [])[:n]:
+        u = _clean_url(x.get("url", ""))
+        if u:
+            out.append({"title": x.get("title", ""), "url": u, "source": "searxng"})
+    return out
 
 
 def mojeek(q, n=20, page=0):
@@ -346,10 +396,38 @@ def mojeek(q, n=20, page=0):
         return None
     d = _get_json(f"https://www.mojeek.com/search?q={quote_plus(q)}&fmt=json&t={n}&api_key={quote_plus(key)}")
     return [
-        {"title": x.get("title", ""), "url": x["url"], "source": "mojeek"}
+        {"title": x.get("title", ""), "url": _clean_url(x.get("url", "")), "source": "mojeek"}
         for x in (((d or {}).get("response") or {}).get("results") or [])
-        if x.get("url")
+        if _clean_url(x.get("url", ""))
     ]
+
+
+def bing_html(q, max_results=10):
+    raw = _get_html(f"https://www.bing.com/search?q={quote_plus(q)}&setlang=tr&cc=TR")
+    out = []
+    for m in re.finditer(r'<li class="b_algo"[^>]*>.*?<h2><a[^>]*href="([^"]+)"[^>]*>(.*?)</a>', raw, re.S):
+        u = _clean_url(m.group(1))
+        h = host_of(u or "")
+        if u and h and "bing.com" not in h and "microsoft.com" not in h:
+            title = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", html_lib.unescape(m.group(2)))).strip()
+            out.append({"title": title or h, "url": u, "source": "bing"})
+        if len(out) >= max_results:
+            break
+    return out
+
+
+def yahoo_html(q, max_results=10):
+    raw = _get_html(f"https://search.yahoo.com/search?p={quote_plus(q)}")
+    out = []
+    for m in re.finditer(r'<a[^>]*class="[^"]*ac-algo[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', raw, re.S):
+        u = _clean_url(m.group(1))
+        h = host_of(u or "")
+        if u and h and "yahoo.com" not in h:
+            title = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", html_lib.unescape(m.group(2)))).strip()
+            out.append({"title": title or h, "url": u, "source": "yahoo"})
+        if len(out) >= max_results:
+            break
+    return out
 
 
 PROVIDERS = (
@@ -367,7 +445,7 @@ def active_sources():
         for env, n in (("URLSCAN_API_KEY", "urlscan(anahtarlı)"), ("SAFEBROWSING_API_KEY", "Safe Browsing"))
         if os.environ.get(env, "").strip()
     ]
-    return names + ["Telegram/X Probe", "OpenPhish", "urlscan", "DDG/Yahoo (yedek)"]
+    return names + ["Bing", "Yahoo", "DDG", "Telegram/X Probe", "OpenPhish", "urlscan"]
 
 
 def source_summary(hits):
@@ -420,12 +498,24 @@ def search_all(keywords, fallback, per_query=10, depth=2, brand="", domain=""):
                 out += fn(q, page=p) or []
             except Exception:
                 pass
-        if not out and p == 0:
-            _throttle("fallback", GAP["fallback"])
+        if p == 0:
+            _throttle("Bing", GAP["Bing"])
             try:
-                out = fallback(q, max_results=per_query) or []
+                out += bing_html(q, max_results=per_query)
             except Exception:
-                out = []
+                pass
+            if len(out) < 3:
+                _throttle("Yahoo", GAP["Yahoo"])
+                try:
+                    out += yahoo_html(q, max_results=per_query)
+                except Exception:
+                    pass
+            if not out:
+                _throttle("fallback", GAP["fallback"])
+                try:
+                    out = fallback(q, max_results=per_query) or []
+                except Exception:
+                    out = []
         for h in out:
             h["keyword"] = q
         return out
@@ -434,7 +524,11 @@ def search_all(keywords, fallback, per_query=10, depth=2, brand="", domain=""):
     with ThreadPoolExecutor(4) as ex:
         for res in ex.map(one, tasks):
             for h in res or []:
-                key = (host_of(h["url"]), urlparse(h["url"]).path)
+                u = _clean_url(h.get("url", ""))
+                if not u:
+                    continue
+                h["url"] = u
+                key = (host_of(u), urlparse(u).path)
                 if key not in seen:
                     seen.add(key)
                     hits.append(h)
@@ -466,10 +560,13 @@ def threat_feeds(brand, cap=60):
     if len(brand) >= 3:
         for u in _openphish():
             if brand in u.lower():
+                clean = _clean_url(u) or u
+                if not is_com_domain(host_of(clean)):
+                    continue
                 out.append(
                     {
-                        "title": "OpenPhish listesi",
-                        "url": u,
+                        "title": host_of(clean) or "OpenPhish kaydı",
+                        "url": clean,
                         "source": "openphish",
                         "keyword": "tehdit-akışı",
                         "listed": True,
@@ -483,12 +580,14 @@ def threat_feeds(brand, cap=60):
     seen = set()
     for x in (d or {}).get("results") or []:
         pg = x.get("page") or {}
-        if pg.get("url") and pg.get("domain") not in seen:
-            seen.add(pg.get("domain"))
+        clean = _clean_url(pg.get("url", ""))
+        dom = (pg.get("domain") or host_of(clean or "")).removeprefix("www.")
+        if clean and dom and is_com_domain(dom) and dom not in seen:
+            seen.add(dom)
             out.append(
                 {
-                    "title": pg.get("title") or pg.get("domain", ""),
-                    "url": pg["url"],
+                    "title": pg.get("title") or dom,
+                    "url": clean,
                     "source": "urlscan",
                     "keyword": "tehdit-akışı",
                 }
@@ -537,7 +636,7 @@ def apply_safe_browsing(hits, results):
                     status="danger",
                     risk=98,
                     label="GOOGLE SAFE BROWSING: ZARARLI",
-                    reason="Google Safe Browsing bu adresi zararlı/oltalama olarak işaretlemiş.",
+                    reason=f"Google Safe Browsing zararlı olarak işaretledi: {u}",
                 )
             else:
                 o["score"] = 100
@@ -553,23 +652,12 @@ def fold(x):
     return x.translate(_FOLD).lower()
 
 
-EXTRA_TLDS = [
-    "cc", "vip", "club", "live", "life", "world", "link", "click", "icu", "cfd", "sbs", "bond", "lol",
-    "pw", "ws", "me", "us", "eu", "biz", "cyou", "rest", "fun", "tech", "pro", "one", "digital",
-    "support", "help", "cloud", "website", "space", "today", "services", "center", "company", "group", "bet", "win",
-]
+EXTRA_TLDS = ["com"]
 CAP = {1: 800, 2: 3500, 3: 8000}
 
 
 def tld_list(depth, own_tld):
-    t = (
-        ["com", "net", "org"]
-        if depth <= 1
-        else list(dw.COMMON_TLDS) + EXTRA_TLDS[:12]
-        if depth == 2
-        else list(dw.COMMON_TLDS) + EXTRA_TLDS
-    )
-    return list(dict.fromkeys(t + [own_tld]))
+    return ["com"]
 
 
 def tokens(keywords, brand, depth=1):
@@ -588,6 +676,8 @@ def _idna(d):
     try:
         d = d.encode("idna").decode("ascii")
     except UnicodeError:
+        return None
+    if not is_com_domain(d):
         return None
     first = d.split(".")[0]
     return (
@@ -612,13 +702,13 @@ def keyword_candidates(domain, keywords, depth=2):
             user_t += ["".join(parts), "-".join(parts), fold("".join(parts)), fold("-".join(parts))]
     user_t = list(dict.fromkeys(user_t))
     builtin = [t for t in tokens([], brand, depth) if t not in user_t]
-    tl, short, out = tld_list(depth, tld), list(dict.fromkeys([tld, "com", "net"])), {}
+    tl, short, out = ["com"], ["com"], {}
     pats = lambda b, t: (b + t, t + b, f"{b}-{t}", f"{t}-{b}")
 
     def add(lab, tlds, kind):
         for x in tlds:
             d = _idna(f"{lab}.{x}")
-            if d and d != domain:
+            if d and d != domain and is_com_domain(d):
                 out.setdefault(d, kind)
 
     for t in user_t:
@@ -658,7 +748,7 @@ def ct_search(brand, toks, domain, depth=2):
                 if len(p) < 2:
                     continue
                 reg = ".".join(p[-(3 if len(p) >= 3 and p[-2] in _TWO else 2):])
-                if brand in reg and reg != domain:
+                if brand in reg and reg != domain and is_com_domain(reg):
                     out.add(reg)
     return out
 
@@ -672,14 +762,16 @@ def hits_to_candidates(hits, brand, own):
         is_ad = src.endswith("-reklam")
         is_bio = src == "telegram-bio-link"
         kind = "social-bio-link" if is_bio else ("ad-redirect" if is_ad else "search-hit")
-        if start and not in_own(start, own) and (h.get("status") in ("danger", "warning") or h.get("listed") or is_ad or is_bio):
+        if start and is_com_domain(start) and not in_own(start, own) and (h.get("status") in ("danger", "warning") or h.get("listed") or is_ad or is_bio):
             out[start] = kind
-        if final and final != start and not in_own(final, own) and (h.get("risk", 0) >= 40 or is_ad or is_bio):
+        if final and final != start and is_com_domain(final) and not in_own(final, own) and (h.get("risk", 0) >= 40 or is_ad or is_bio):
             out[final] = kind
     clean = {}
     for d, k in out.items():
         try:
-            clean[dw.normalize_domain(d)] = k
+            nd = dw.normalize_domain(d)
+            if is_com_domain(nd):
+                clean[nd] = k
         except ValueError:
             pass
     return dict(list(clean.items())[:400])
