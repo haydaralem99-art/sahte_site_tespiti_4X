@@ -38,7 +38,7 @@ _JS = [
     )
 ]
 _LURE_RX = re.compile(
-    r"(giris|giriş|login|destek|support|resmi|official|kampanya|bonus|hesap|account|odeme|ödeme|indir|apk|whatsapp|canli|canlı|dogrula|doğrula|sponsor|reklam)",
+    r"(giris|giriş|guncel|güncel|adres|tikla|tıkla|login|destek|support|resmi|official|kampanya|bonus|hesap|account|odeme|ödeme|indir|apk|whatsapp|canli|canlı|dogrula|doğrula|sponsor|reklam)",
     re.I,
 )
 
@@ -158,7 +158,9 @@ def verify_hit(hit, own, brand=None):
     b = (brand or "").lower()
     target_dom = hit["final_domain"] or j["start"]
     combined = f"{hit.get('title', '')} {hit.get('url', '')} {hit['final_url']} {target_dom}".lower()
-    brand_or_lure = bool((b and b in combined) or _LURE_RX.search(combined))
+    has_brand = bool(b and b in combined)
+    has_lure = bool(_LURE_RX.search(combined))
+    redirected_away = bool(j["start"] and j["final"] and j["start"] != j["final"] and not j["final_trusted"])
     src = str(hit.get("source", ""))
     is_ad = src.endswith("-reklam")
     is_social_bio = src == "telegram-bio-link"
@@ -177,6 +179,13 @@ def verify_hit(hit, own, brand=None):
             label="ORİJİNAL SİTEYE YÖNLENİYOR",
             reason=f"{j['start']} -> {target_dom} (resmi site).",
         )
+    elif redirected_away and (has_brand or has_lure):
+        hit.update(
+            status="danger",
+            risk=94,
+            label="SAHTE GİRİŞ YÖNLENDİRMESİ",
+            reason=f"Marka/giriş çağrısı yapılan {j['start']} bağlantısı farklı siteye ({target_dom} / {hit['final_url']}) yönleniyor.",
+        )
     elif is_social_bio and not j["final_trusted"]:
         hit.update(
             status="danger",
@@ -191,24 +200,18 @@ def verify_hit(hit, own, brand=None):
             label="SAHTE SPONSOR REKLAM HEDEFİ",
             reason=f"Sponsorlu reklam {target_dom} ({hit['final_url']}) adresine yönleniyor.",
         )
-    elif b and j["start"] != j["final"] and not j["final_trusted"] and b in j["final"]:
+    elif b and not j["final_trusted"] and (b in target_dom or b in hit["final_url"].lower()):
         hit.update(
             status="danger",
             risk=90,
-            label="SAHTE YÖNLENDİRME HEDEFİ",
-            reason=f"{j['start']} bağlantısı marka taklidi {target_dom} ({hit['final_url']}) adresine yönleniyor.",
+            label="TAKLİT HEDEF SİTE",
+            reason=f"Marka ({b}) ile ilişkili hedef adres: {target_dom} ({hit['final_url']}).",
         )
-    elif j["start"] != j["final"] and not j["final_trusted"]:
-        if brand_or_lure:
-            hit["risk"] = max(hit.get("risk", 0), 78)
-            hit["status"] = "danger"
-            hit["label"] = "ŞÜPHELİ YÖNLENDİRME"
-            hit["reason"] = f"{j['start']} -> {target_dom} ({hit['final_url']}) yönlendirmesi bulundu."
-        else:
-            hit["risk"] = max(hit.get("risk", 0), 42)
-            hit["status"] = "warning"
-            hit["label"] = "DIŞ YÖNLENDİRME"
-            hit["reason"] = f"{j['start']} -> {target_dom} ({hit['final_url']}) yönlendirmesi bulundu."
+    elif redirected_away:
+        hit["risk"] = max(hit.get("risk", 0), 58)
+        hit["status"] = "warning"
+        hit["label"] = "DIŞ YÖNLENDİRME"
+        hit["reason"] = f"{j['start']} -> {target_dom} ({hit['final_url']}) yönlendirmesi bulundu."
     if hit.get("listed") and not j["final_trusted"]:
         hit.update(
             status="danger",
@@ -290,16 +293,28 @@ def is_parked(html):
 
 
 TEMPLATES = [
-    "{k} .com", "{k} giriş .com", "{k} resmi site .com", "{k} müşteri hizmetleri .com",
-    "{k} kampanya .com", "{k} indir .com", "{k} telefon .com", "{k} indirim .com",
+    "{k}",
+    "{k} giriş",
+    "{k} güncel giriş",
+    "{k} giriş adresi",
+    "{k} yeni adres",
+    "{k} resmi site",
+    "{k} tıkla giriş",
+    "{k} destek",
 ]
 EXTRA_TEMPLATES = [
-    "{k} güncel giriş .com", "{k} yeni adres .com", "{k} üye ol .com", "{k} şifre yenileme .com",
-    "{k} apk indir .com", "{k} whatsapp hattı .com", "{k} resmi giriş sayfası .com", "{k} sponsorlu giriş .com",
+    "{k}1",
+    "{k}2",
+    "{k} 2026",
+    "{k} müşteri hizmetleri",
+    "{k} kampanya",
+    "{k} şifre yenileme",
+    "{k} apk indir",
+    "{k} whatsapp hattı",
 ]
 
 _NEXT, _LOCK = {}, threading.Lock()
-GAP = {"Brave": 1.1, "Serper/Google": 0.25, "SearXNG": 0.4, "Mojeek": 1.1, "Bing": 0.9, "Yahoo": 1.0, "fallback": 1.4}
+GAP = {"Brave": 1.0, "Serper/Google": 0.25, "SearXNG": 0.4, "Mojeek": 1.0, "Bing": 0.85, "Yahoo": 0.95, "fallback": 1.2}
 
 
 def _throttle(name, gap):
@@ -319,7 +334,7 @@ def _get_json(url, headers=None, data=None, timeout=12, retries=1):
                 return json.loads(r.read(3_000_000).decode("utf-8", "replace"))
         except Exception:
             if i < retries:
-                time.sleep(2.0)
+                time.sleep(1.5)
     return None
 
 
@@ -445,7 +460,7 @@ def active_sources():
         for env, n in (("URLSCAN_API_KEY", "urlscan(anahtarlı)"), ("SAFEBROWSING_API_KEY", "Safe Browsing"))
         if os.environ.get(env, "").strip()
     ]
-    return names + ["Bing", "Yahoo", "DDG", "Telegram/X Probe", "OpenPhish", "urlscan"]
+    return names + ["Bing", "DDG", "Yahoo", "Telegram/X Probe", "OpenPhish", "urlscan"]
 
 
 def source_summary(hits):
@@ -459,6 +474,9 @@ def build_targeted_queries(keywords, brand="", domain="", depth=2):
     brand_clean = (brand or "").strip().lower()
     dom_clean = (domain or "").strip().lower()
     base_terms = []
+    if brand_clean:
+        base_terms.append(brand_clean)
+        base_terms.extend([f"{brand_clean}1", f"{brand_clean}2", f"{brand_clean} giriş", f"{brand_clean} güncel giriş"])
     for kw in keywords:
         k = re.sub(r"\s+", " ", str(kw or "").strip())
         if not k:
@@ -466,16 +484,14 @@ def build_targeted_queries(keywords, brand="", domain="", depth=2):
         base_terms.append(k)
         if brand_clean and brand_clean not in k.lower():
             base_terms.append(f"{brand_clean} {k}")
-    if brand_clean and not base_terms:
-        base_terms.append(brand_clean)
 
     tpl = TEMPLATES[:4] if depth == 1 else TEMPLATES if depth == 2 else TEMPLATES + EXTRA_TEMPLATES
-    cap = {1: 18, 2: 56, 3: 110}[depth]
+    cap = {1: 24, 2: 68, 3: 120}[depth]
     queries = []
     for term in dict.fromkeys(base_terms):
         for t in tpl:
             q = t.format(k=term)
-            if dom_clean and brand_clean and brand_clean in q.lower():
+            if dom_clean:
                 q = f"{q} -site:{dom_clean}"
             queries.append(q)
     return list(dict.fromkeys(queries))[:cap]
@@ -504,24 +520,23 @@ def search_all(keywords, fallback, per_query=10, depth=2, brand="", domain=""):
                 out += bing_html(q, max_results=per_query)
             except Exception:
                 pass
+            _throttle("fallback", GAP["fallback"])
+            try:
+                out += fallback(q, max_results=per_query) or []
+            except Exception:
+                pass
             if len(out) < 3:
                 _throttle("Yahoo", GAP["Yahoo"])
                 try:
                     out += yahoo_html(q, max_results=per_query)
                 except Exception:
                     pass
-            if not out:
-                _throttle("fallback", GAP["fallback"])
-                try:
-                    out = fallback(q, max_results=per_query) or []
-                except Exception:
-                    out = []
         for h in out:
             h["keyword"] = q
         return out
 
     seen, hits = set(), []
-    with ThreadPoolExecutor(4) as ex:
+    with ThreadPoolExecutor(6) as ex:
         for res in ex.map(one, tasks):
             for h in res or []:
                 u = _clean_url(h.get("url", ""))
