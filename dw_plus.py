@@ -2,6 +2,7 @@
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from difflib import SequenceMatcher
 import html as html_lib
 import json
 import os
@@ -43,6 +44,9 @@ _LURE_RX = re.compile(
     r"(giris|giriş|guncel|güncel|adres|tikla|tıkla|login|destek|support|resmi|official|kampanya|bonus|hesap|account|odeme|ödeme|indir|apk|whatsapp|canli|canlı|dogrula|doğrula|sponsor|reklam)",
     re.I,
 )
+_TITLE_RX = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
+_PASS_RX = re.compile(r'<input[^>]+type=["\']?password["\']?', re.I)
+_FORM_ACTION_RX = re.compile(r'<form[^>]+action=["\']([^"\']*)["\']', re.I)
 
 
 def is_com_domain(d):
@@ -295,12 +299,95 @@ def judge(chain, own):
     }
 
 
-def _attach_intel(hit, brand, j, ch_detail, evidence):
+def compare_target_page(target_url, orig_feat=None, brand="", timeout=5):
+    p = urlparse(target_url or "")
+    if p.scheme not in ("http", "https") or not p.hostname or not dw._public_host(p.hostname):
+        return {}
+    raw = _get_html(target_url, timeout=timeout)
+    if not raw:
+        return {}
+    tm = _TITLE_RX.search(raw)
+    title = re.sub(r"\s+", " ", html_lib.unescape(tm.group(1))).strip() if tm else ""
+    text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html_lib.unescape(raw))).strip().lower()
+    has_pass = bool(_PASS_RX.search(raw))
+    b = (brand or "").strip().lower()
+    brand_in_page = bool(b and b in text)
+    forms_ext = []
+    target_host = host_of(target_url)
+    for fm in _FORM_ACTION_RX.finditer(raw):
+        act = (fm.group(1) or "").strip()
+        if act and not act.startswith("#") and not act.startswith("javascript:"):
+            ah = host_of(urljoin(target_url, act))
+            if ah and ah != target_host:
+                forms_ext.append(ah)
+    sim = 0.0
+    if orig_feat and orig_feat.get("text"):
+        sim = round(SequenceMatcher(None, (orig_feat.get("text") or "")[:3000].lower(), text[:3000]).ratio(), 2)
+    return {
+        "page_title": title[:160],
+        "has_password": has_pass,
+        "brand_in_page": brand_in_page,
+        "content_sim": sim,
+        "external_form_hosts": sorted(set(forms_ext))[:5],
+    }
+
+
+def record_and_diff_history(path, records):
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    hist = {}
+    if p.exists():
+        try:
+            loaded = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                hist = loaded
+        except Exception:
+            hist = {}
+    now_s = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
+    for rec in records or ():
+        if not isinstance(rec, dict):
+            continue
+        key = (rec.get("domain") or rec.get("url") or "").lower().strip()
+        if not key:
+            continue
+        cur_final = (rec.get("final_domain") or rec.get("domain") or "").lower().strip()
+        cur_risk = int(rec.get("risk", rec.get("score", 0)) or 0)
+        prev = hist.get(key)
+        if not prev:
+            rec["first_seen"] = now_s
+            rec["last_seen"] = now_s
+            rec["history_status"] = "YENİ KEŞİF"
+        else:
+            rec["first_seen"] = prev.get("first_seen") or now_s
+            rec["last_seen"] = now_s
+            prev_final = (prev.get("last_final_domain") or "").lower().strip()
+            prev_risk = int(prev.get("last_risk", 0) or 0)
+            if prev_final and cur_final and prev_final != cur_final:
+                rec["history_status"] = f"YÖNLENME HEDEFi DEĞİŞTİ ({prev_final} -> {cur_final})"
+                rec.setdefault("evidence", []).append(f"Önceki yönlendirme hedefi değişti: {prev_final} -> {cur_final}")
+                if "why" in rec:
+                    rec.setdefault("why", []).append(f"Yönlendirme hedefi değişti ({prev_final} -> {cur_final})")
+                    rec["why_text"] = "; ".join(rec["why"])
+            elif cur_risk >= prev_risk + 20:
+                rec["history_status"] = f"RİSK ARTTI ({prev_risk} -> {cur_risk})"
+            else:
+                rec["history_status"] = f"TAKİPTE ({prev.get('last_seen', now_s)})"
+        hist[key] = {
+            "first_seen": rec["first_seen"],
+            "last_seen": now_s,
+            "last_final_domain": cur_final,
+            "last_risk": cur_risk,
+        }
+    p.write_text(json.dumps(hist, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _attach_intel(hit, brand, j, ch_detail, evidence, page_cmp=None):
     b = (brand or "").strip()
     target_dom = hit.get("final_domain") or j["start"]
     hit["target_brand"] = b or target_dom
     hit["redirected_host"] = target_dom if (j["start"] and target_dom and j["start"] != target_dom) else ""
     hit["hops"] = j["hops"]
+    hit["page_cmp"] = page_cmp or {}
     hit["route_steps"] = [
         {
             "step": idx + 1,
@@ -324,7 +411,7 @@ def _attach_intel(hit, brand, j, ch_detail, evidence):
     return hit
 
 
-def verify_hit(hit, own, brand=None, saved_domains=None):
+def verify_hit(hit, own, brand=None, saved_domains=None, orig_feat=None):
     ch_detail = trace_detailed(hit["url"])
     ch = [{"url": c["url"], "host": c["host"], "how": c["how"]} for c in ch_detail]
     j = judge(ch, own)
@@ -351,6 +438,18 @@ def verify_hit(hit, own, brand=None, saved_domains=None):
     if j["hops"] > 0:
         ev.append(f"{j['hops']} adımlı yönlendirme zinciri ({j['start']} -> {target_dom})")
 
+    page_cmp = {}
+    if not j["final_trusted"] and hit.get("final_url"):
+        page_cmp = compare_target_page(hit["final_url"], orig_feat=orig_feat, brand=brand)
+        if page_cmp.get("brand_in_page") and b:
+            ev.append(f"Hedef sayfa içeriğinde marka ({b}) geçiyor")
+        if page_cmp.get("has_password"):
+            ev.append("Hedef sayfada şifre/giriş formu tespit edildi")
+        if (page_cmp.get("content_sim") or 0) >= 0.45:
+            ev.append(f"Hedef sayfa içeriği orijinale %{int(page_cmp['content_sim'] * 100)} benziyor")
+        if page_cmp.get("external_form_hosts"):
+            ev.append("Form gönderim hedefi farklı domain: " + ", ".join(page_cmp["external_form_hosts"]))
+
     if j["start_trusted"] and not j["final_trusted"]:
         ev.append("Güvenilir başlangıç adresinden dış hedefe yönlenme")
         hit.update(
@@ -375,8 +474,8 @@ def verify_hit(hit, own, brand=None, saved_domains=None):
             label="KAYITLI SAHTE ÖRNEK / BENZERİ",
             reason=f"Önceden kaydedilen sahte site/yönlendirme kalıbıyla eşleşti: {j['start']} -> {target_dom} ({hit['final_url']}).",
         )
-    elif redirected_away and (has_brand or has_lure):
-        if has_brand:
+    elif redirected_away and (has_brand or has_lure or page_cmp.get("brand_in_page")):
+        if has_brand or page_cmp.get("brand_in_page"):
             ev.append(f"Marka ({b}) ifadesiyle farklı hedefe yönlenme")
         if has_lure:
             ev.append("Giriş / güncel adres / tıkla tuzağı ifadesi")
@@ -402,8 +501,8 @@ def verify_hit(hit, own, brand=None, saved_domains=None):
             label="SAHTE SPONSOR REKLAM HEDEFİ",
             reason=f"Sponsorlu reklam {target_dom} ({hit['final_url']}) adresine yönleniyor.",
         )
-    elif b and not j["final_trusted"] and (b in target_dom or b in hit["final_url"].lower()):
-        ev.append(f"Hedef adres/URL içinde marka ({b}) geçiyor")
+    elif b and not j["final_trusted"] and (b in target_dom or b in hit["final_url"].lower() or page_cmp.get("brand_in_page")):
+        ev.append(f"Hedef adres/sayfa içinde marka ({b}) geçiyor")
         hit.update(
             status="danger",
             risk=90,
@@ -424,7 +523,7 @@ def verify_hit(hit, own, brand=None, saved_domains=None):
             label="TEHDİT LİSTESİNDEKİ SİTE",
             reason=f"{hit.get('source')} listesinde kayıtlı adres: {target_dom} ({hit['final_url']}).",
         )
-    return _attach_intel(hit, brand, j, ch_detail, ev)
+    return _attach_intel(hit, brand, j, ch_detail, ev, page_cmp=page_cmp)
 
 
 _FINAL = {getattr(_s, n, None) for n in ("EAI_NONAME", "EAI_NODATA")} | {11001, 11004}
