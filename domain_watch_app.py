@@ -560,13 +560,13 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
 
 
 CSV_FIELDS = [
-    "new", "score", "domain", "technique", "similarity", "has_password", "has_card",
-    "is_parked", "mentions_brand", "http_status", "tls_verified", "title", "ips",
-    "final_url", "age_days", "why_text", "notes",
+    "new", "score", "domain", "intel_class", "history_status", "technique", "similarity",
+    "has_password", "has_card", "is_parked", "mentions_brand", "http_status", "tls_verified",
+    "title", "ips", "final_url", "age_days", "why_text", "notes",
 ]
 
 PAGE = r"""<!doctype html><html lang="tr"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>Sahte Domain, Sosyal Medya &amp; Yönlendirme İstihbaratı</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>AegisWatch v2.0 — Marka Taklidi, Bağlantı &amp; Yönlendirme İstihbaratı</title>
 <style>
 :root{--bg:#080b0f;--panel:#0e131b;--panel-2:#151c28;--line:rgba(226,232,240,.11);--line-gold:rgba(212,175,106,.34);
 --ink:#f2f5fa;--mute:#9aa7ba;--gold:#d4af6a;--gold-soft:rgba(212,175,106,.13);--red:#ef6a57;--red-bg:rgba(239,106,87,.16);
@@ -579,7 +579,7 @@ main{max-width:1240px;margin:0 auto;padding:42px 28px 100px}
 .brand{display:flex;align-items:center;gap:16px}
 .mark{width:18px;height:18px;border-radius:5px;background:var(--gold);box-shadow:0 0 22px rgba(212,175,106,.55);flex:none}
 h1{font:700 2rem/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;margin:0;letter-spacing:-.01em}
-.sub{color:var(--mute);font-size:1rem;margin:6px 0 0;max-width:820px}
+.sub{color:var(--mute);font-size:1rem;margin:6px 0 0;max-width:860px}
 .pill{font-size:.85rem;color:var(--gold);background:var(--gold-soft);border:1px solid var(--line-gold);padding:7px 16px;border-radius:999px;font-weight:600}
 form{background:linear-gradient(180deg,var(--panel),#0b1017);border:1px solid var(--line);border-radius:18px;padding:30px;display:grid;gap:22px;box-shadow:0 20px 60px rgba(0,0,0,.35)}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:22px}
@@ -606,6 +606,8 @@ button:disabled{opacity:.45;cursor:wait;transform:none}
 #out{margin-top:36px}
 .meta-bar{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px 20px;font-size:.92rem;color:var(--mute)}
 .meta-bar strong{color:var(--ink)}
+.modstrip{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}
+.modchip{font-size:.82rem;padding:5px 12px;border-radius:999px;background:var(--panel-2);border:1px solid var(--line-gold);color:var(--gold)}
 .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px;margin:22px 0 8px}
 .stat{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px 22px;display:flex;flex-direction:column;gap:4px}
 .stat b{font-size:2.4rem;line-height:1;font-weight:700;font-variant-numeric:tabular-nums}
@@ -658,11 +660,11 @@ summary{cursor:pointer;font-weight:600;color:var(--gold)}
   <div class="brand">
    <span class="mark" aria-hidden="true"></span>
    <div>
-    <h1>Sahte Domain, Sosyal Medya &amp; Yönlendirme İstihbaratı</h1>
-    <p class="sub">Adım 2: Yönlendirme rotası, hedef sayfa içeriği/form kıyaslaması ve geçmiş değişim takibiyle taklit siteleri ve yönlendirmeleri analiz eder.</p>
+    <h1>Marka Taklidi, Bağlantı &amp; Yönlendirme İstihbaratı</h1>
+    <p class="sub">AegisWatch v2.0 Final: Yönlendirme rotası, hedef içerik/form kıyaslaması, Telegram/X ve reklam analizi, örnek öğrenme ve geçmiş değişim takibi.</p>
    </div>
   </div>
-  <span class="pill">AegisWatch · v2.0-step2</span>
+  <span class="pill">AegisWatch · v2.0 Final</span>
  </div>
 
  <form id="f">
@@ -737,6 +739,13 @@ summary{cursor:pointer;font-weight:600;color:var(--gold)}
    <span id="orig"></span>
    <span id="engine"></span>
   </div>
+  <div class="modstrip">
+   <span class="modchip">Yönlendirme Zinciri: Aktif</span>
+   <span class="modchip">Hedef İçerik &amp; Form Kıyaslama: Aktif</span>
+   <span class="modchip">Telegram / X &amp; Reklam: Aktif</span>
+   <span class="modchip">Geçmiş &amp; Örnek Hafızası: Aktif</span>
+   <span class="modchip">Tehdit İstihbaratı: Aktif</span>
+  </div>
 
   <div class="stats" id="stats"></div>
 
@@ -778,6 +787,7 @@ summary{cursor:pointer;font-weight:600;color:var(--gold)}
    </select>
    <button class="ghost" id="copy" type="button">Adresleri kopyala</button>
    <button class="ghost" id="csv" type="button">CSV indir</button>
+   <button class="ghost" id="jsonbtn" type="button">JSON indir</button>
   </div>
   <div class="wrap"><table><thead><tr><th>Risk</th><th>Adres</th><th>Teknik</th><th>Benzerlik</th><th>Kanıtlar</th><th></th></tr></thead><tbody id="rows"></tbody></table></div>
 
@@ -918,6 +928,7 @@ $('#rmark').onclick=async()=>{const j=await (await fetch('/api/mark',{method:'PO
 $('#ralive').onclick=async()=>{$('#rstat').textContent='Kontrol ediliyor...';const j=await (await fetch('/api/alive?domain='+encodeURIComponent(cur))).json();$('#rstat').textContent=j.alive?'DNS kaydı aktif.':'DNS kaydı bulunamadı.'};
 $('#copy').onclick=async()=>{await navigator.clipboard.writeText(shown().map(r=>r.domain).join('\n'));$('#copy').textContent='Kopyalandı';setTimeout(()=>$('#copy').textContent='Adresleri kopyala',1500)};
 $('#csv').onclick=()=>location.href='/api/csv?id='+job;
+$('#jsonbtn').onclick=()=>location.href='/api/json?id='+job;
 </script></body></html>"""
 
 
@@ -953,6 +964,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(json.dumps(build_report(job, valid_domain(dom))))
         if u.path == "/api/job" and job:
             return self.send(json.dumps(job))
+        if u.path == "/api/json" and job and job.get("status") == "done":
+            payload = {
+                "original": job.get("original"),
+                "stats": job.get("stats"),
+                "search_engine": job.get("search_engine"),
+                "results": job.get("results"),
+                "search_hits": job.get("search_hits"),
+                "social_accounts": job.get("social_accounts"),
+            }
+            return self.send(
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                "application/json",
+                headers={"Content-Disposition": "attachment; filename=aegiswatch_istihbarat.json"},
+            )
         if u.path == "/api/csv" and job and job.get("results") is not None:
             buf = io.StringIO()
             w = csv.DictWriter(buf, fieldnames=CSV_FIELDS, extrasaction="ignore")
