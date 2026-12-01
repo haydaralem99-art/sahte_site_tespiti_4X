@@ -37,6 +37,7 @@ def _reports_dir():
 REPORTS = _reports_dir()
 REPORTED = REPORTS / "reported.json"
 FAKE_SAMPLES_FILE = REPORTS / "fake_samples.json"
+INTEL_HISTORY_FILE = REPORTS / "intel_history.json"
 OK_DOM = re.compile(r"(?=.{3,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 KW, HITS = [], {}
@@ -391,6 +392,8 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
         job.update(stage="Orijinal site inceleniyor")
         page = dw.fetch(domain)
         orig_feat = dw.features(page["html"]) if page else None
+        if page and page.get("html"):
+            orig_feat["text"] = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html_lib.unescape(page["html"]))).strip()
         orig_host = (urlparse(page["final_url"]).hostname or domain).removeprefix("www.") if page else domain
         own.add(orig_host)
 
@@ -416,7 +419,7 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
                 c["keyword"] = h.get("keyword", "")
                 c["listed"] = h.get("listed", False)
                 try:
-                    return dp.verify_hit(c, own, brand, saved_domains=saved_doms)
+                    return dp.verify_hit(c, own, brand, saved_domains=saved_doms, orig_feat=orig_feat)
                 except Exception:
                     return c
 
@@ -457,7 +460,7 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
                 c = classify_search_hit({"title": clean_u, "url": clean_u, "source": "tarayici"}, brand, own, domain)
                 c["keyword"] = "elle"
                 try:
-                    return dp.verify_hit(c, own, brand, saved_domains=saved_doms)
+                    return dp.verify_hit(c, own, brand, saved_domains=saved_doms, orig_feat=orig_feat)
                 except Exception:
                     return c
 
@@ -532,6 +535,7 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
             list(ex.map(safe_enrich, live))
         dp.apply_cluster_signals(live, clusters)
         dp.apply_safe_browsing(search_hits, live)
+        dp.record_and_diff_history(INTEL_HISTORY_FILE, search_hits + live)
         search_hits.sort(key=lambda x: -x["risk"])
         live.sort(key=lambda r: -r["score"])
         seen_path.write_text(json.dumps(sorted(seen | {r["domain"] for r in live})))
@@ -655,10 +659,10 @@ summary{cursor:pointer;font-weight:600;color:var(--gold)}
    <span class="mark" aria-hidden="true"></span>
    <div>
     <h1>Sahte Domain, Sosyal Medya &amp; Yönlendirme İstihbaratı</h1>
-    <p class="sub">Adım 1: Yönlendirme rotası, hedef değişimi, marka ilişkisi ve kanıt sınıfıyla taklit siteleri ve sahte yönlendirmeleri analiz eder.</p>
+    <p class="sub">Adım 2: Yönlendirme rotası, hedef sayfa içeriği/form kıyaslaması ve geçmiş değişim takibiyle taklit siteleri ve yönlendirmeleri analiz eder.</p>
    </div>
   </div>
-  <span class="pill">AegisWatch · v2.0-step1</span>
+  <span class="pill">AegisWatch · v2.0-step2</span>
  </div>
 
  <form id="f">
@@ -875,11 +879,11 @@ function renderSearch(){
   const targetUrl=x.final_url||x.url||'';
   const targetDom=x.final_domain||x.domain||'';
   return `<article class="card ${esc(x.status)}">
-   <div class="ch"><span class="tag ${esc(x.status)}">${esc(x.label)}</span>${x.intel_class?'<span class="icls">'+esc(x.intel_class)+'</span>':''}<span class="src">${esc(x.source||'web')}</span><span class="risk">Risk ${esc(x.risk)}</span></div>
+   <div class="ch"><span class="tag ${esc(x.status)}">${esc(x.label)}</span>${x.intel_class?'<span class="icls">'+esc(x.intel_class)+'</span>':''}${x.history_status?'<span class="src">'+esc(x.history_status)+'</span>':''}<span class="src">${esc(x.source||'web')}</span><span class="risk">Risk ${esc(x.risk)}</span></div>
    <h3>${esc(targetDom||targetUrl)}</h3>
    <div class="dom">Bağlantı: ${esc(targetUrl)}</div>
    ${x.url&&x.final_url&&x.url!==x.final_url?'<div class="dom">İlk adres: '+esc(x.url)+' &rarr; Hedef: '+esc(x.final_url)+'</div>':''}
-   ${x.target_brand?'<div class="t" style="margin-top:6px">Taklit/hedef marka: <strong>'+esc(x.target_brand)+'</strong>'+(x.redirected_host?' · Yönlenilen domain: <strong>'+esc(x.redirected_host)+'</strong>':'')+(typeof x.hops==='number'?' · Adım: <strong>'+x.hops+'</strong>':'')+'</div>':''}
+   ${x.target_brand?'<div class="t" style="margin-top:6px">Taklit/hedef marka: <strong>'+esc(x.target_brand)+'</strong>'+(x.redirected_host?' · Yönlenilen domain: <strong>'+esc(x.redirected_host)+'</strong>':'')+(typeof x.hops==='number'?' · Adım: <strong>'+x.hops+'</strong>':'')+(x.first_seen?' · İlk görülme: <strong>'+esc(x.first_seen)+'</strong>':'')+'</div>':''}
    <p class="why">${esc(x.reason)}</p>${evHtml(x)}${chainHtml(x)}
    <div class="t" style="margin-top:10px">Sorgu: ${esc(x.keyword||'-')}</div></article>`;
  }).join('')||'<p class="t">Bu filtreyle eşleşen sonuç yok.</p>';
@@ -892,7 +896,7 @@ function render(){
  $('#sum').textContent=v.length?`Sahte domain adayları (${v.length})`:'Sahte domain adayları (0)';
  $('#rows').innerHTML=v.map(r=>`<tr>
   <td><span class="rk" style="--c:${col(r.score)}">${r.score}</span></td>
-  <td><span class="dom">${esc(r.domain)}</span>${r.new?'<span class="new">yeni</span>':''}${r.intel_class?'<div class="t">'+esc(r.intel_class)+'</div>':''}${r.final_url?'<div class="t">'+esc(r.final_url)+'</div>':''}${r.has_password?'<div class="t">şifre formu tespit edildi</div>':''}</td>
+  <td><span class="dom">${esc(r.domain)}</span>${r.new?'<span class="new">yeni</span>':''}${r.history_status?'<div class="t">'+esc(r.history_status)+'</div>':''}${r.intel_class?'<div class="t">'+esc(r.intel_class)+'</div>':''}${r.final_url?'<div class="t">'+esc(r.final_url)+'</div>':''}${r.has_password?'<div class="t">şifre formu tespit edildi</div>':''}</td>
   <td class="t">${esc(r.technique)}</td>
   <td>${((r.similarity||0)*100).toFixed(0)}%</td>
   <td class="t">${(r.why||[]).map(esc).join('<br>')||esc(r.notes)}${r.title?'<br><i>'+esc(r.title)+'</i>':''}</td>
