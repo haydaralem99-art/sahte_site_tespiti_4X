@@ -121,7 +121,7 @@ def _clean_search_url(href):
     return dp._clean_url(href)
 
 
-def search_google_api(keyword, num=8):
+def search_google_api(keyword, num=12):
     api_key = os.environ.get("GOOGLE_API_KEY", "").strip()
     cx = os.environ.get("GOOGLE_CX", "").strip()
     if not api_key or not cx:
@@ -138,7 +138,7 @@ def search_google_api(keyword, num=8):
     return out
 
 
-def search_ddg_html(keyword, max_results=8):
+def search_ddg_html(keyword, max_results=15):
     raw_html = http_text(f"https://html.duckduckgo.com/html/?q={quote_plus(keyword)}", timeout=10)
     out = []
     for m in re.finditer(r'<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', raw_html, re.S):
@@ -151,15 +151,15 @@ def search_ddg_html(keyword, max_results=8):
     return out
 
 
-def search_yahoo_html(keyword, max_results=8):
+def search_yahoo_html(keyword, max_results=15):
     return dp.yahoo_html(keyword, max_results=max_results)
 
 
-def search_bing_html(keyword, max_results=8):
+def search_bing_html(keyword, max_results=15):
     return dp.bing_html(keyword, max_results=max_results)
 
 
-def search_keyword_live(keyword, max_results=8):
+def search_keyword_live(keyword, max_results=15):
     collected = []
     seen = set()
     for env, _, fn in dp.PROVIDERS:
@@ -185,8 +185,6 @@ def search_keyword_live(keyword, max_results=8):
                     collected.append(it)
         except Exception:
             continue
-        if len(collected) >= max_results:
-            break
     return collected[:max_results]
 
 
@@ -194,11 +192,14 @@ def classify_search_hit(item, brand, own_set, official_domain):
     clean_u = _clean_search_url(item.get("url", "")) or item.get("url", "")
     host = (urlparse(clean_u).hostname or "").lower().removeprefix("www.")
     reg_brand, _ = dw.split_domain(host) if host else ("", "")
+    stem, _ = dp.split_brand_and_num(brand)
+    b_cmp = (stem or brand or "").lower()
+    reg_stem, _ = dp.split_brand_and_num(reg_brand)
     trusted = any(host == o or host.endswith("." + o) for o in own_set)
-    sim = SequenceMatcher(None, (brand or "").lower(), reg_brand.lower()).ratio()
+    sim = SequenceMatcher(None, b_cmp, (reg_stem or reg_brand).lower()).ratio()
     title_l = (item.get("title") or "").lower()
     url_l = clean_u.lower()
-    brand_hit = bool(brand and (brand.lower() in host or brand.lower() in title_l or brand.lower() in url_l))
+    brand_hit = bool(b_cmp and (b_cmp in host or b_cmp in title_l or b_cmp in url_l))
     lure_hit = bool(dp._LURE_RX.search(f"{title_l} {url_l}"))
     src = str(item.get("source", ""))
     is_ad = src.endswith("-reklam")
@@ -208,16 +209,16 @@ def classify_search_hit(item, brand, own_set, official_domain):
         status, risk, label = "safe", 0, "GÜVENİLİR SİTE"
         reason = f"Onaylı site: {host} ({clean_u})"
     elif is_social_bio:
-        status, risk, label = "danger", 94, "SAHTE SOSYAL YÖNLENDİRME"
+        status, risk, label = "danger", 95, "SAHTE SOSYAL YÖNLENDİRME"
         reason = f"Sahte sosyal hesap linki: {host} -> {clean_u}"
     elif is_ad:
-        status, risk, label = "danger", 90, "SAHTE SPONSOR REKLAM"
+        status, risk, label = "danger", 92, "SAHTE SPONSOR REKLAM"
         reason = f"Sponsorlu reklam adresi: {host} ({clean_u})"
-    elif (brand_hit or sim >= 0.65) and (lure_hit or (brand and brand.lower() in host) or sim >= 0.72):
-        status, risk, label = "danger", 85, "TAKLİT / ŞÜPHELİ SİTE"
-        reason = f"Taklit/şüpheli adres: {host} ({clean_u})"
+    elif (brand_hit or sim >= 0.65) and (lure_hit or (b_cmp and b_cmp in host) or sim >= 0.72):
+        status, risk, label = "danger", 88, "TAKLİT / SAHTE BAHSETME"
+        reason = f"Taklit/sahte bahsetme adresi: {host} ({clean_u})"
     elif brand_hit or sim >= 0.55 or lure_hit:
-        status, risk, label = "warning", 50, "İNCELEME GEREKTİREN SİTE"
+        status, risk, label = "warning", 54, "İNCELEME GEREKTİREN SİTE"
         reason = f"İncelenecek adres: {host} ({clean_u})"
     else:
         status, risk, label = "safe", 10, "MARKA DIŞI SİTE"
@@ -239,8 +240,10 @@ def classify_search_hit(item, brand, own_set, official_domain):
 
 
 def ct_candidates(brand, domain):
+    stem, _ = dp.split_brand_and_num(brand)
+    b = stem or brand
     out = set()
-    data = http_json(f"https://crt.sh/?q=%25{brand}%25&output=json", 20)
+    data = http_json(f"https://crt.sh/?q=%25{b}%25&output=json", 20)
     if not isinstance(data, list):
         return out
     for row in data[:10000]:
@@ -250,7 +253,7 @@ def ct_candidates(brand, domain):
                 continue
             k = 3 if len(parts) >= 3 and parts[-2] in ("com", "net", "org", "gov", "edu", "co") else 2
             reg = ".".join(parts[-k:])
-            if brand in reg and reg != domain and dp.is_com_domain(reg):
+            if b in reg and reg != domain and dp.is_com_domain(reg):
                 out.add(reg)
     return out
 
@@ -284,32 +287,45 @@ def enrich(r):
             why.append(f"{age} gün önce kayıtlanmış (yeni)")
         else:
             why.append(f"{age} gün önce kayıtlanmış")
+    if r.get("technique") == "num-band-clone":
+        s += 24
+        why.append("Orijinal sitenin güncel sayısal kuşağına komşu klon domain")
     if r.get("technique") == "learned-fake":
         s += 22
         why.append("Kaydedilmiş sahte site/yönlendirme örneklerinden türetildi")
+    if r.get("technique") == "redirect-variant":
+        s += 20
+        why.append("Aramada bulunan yönlendirme/hedef adresten türetilen benzer domain")
+    if r.get("technique") == "brand-variant":
+        s += 16
+        why.append("Orijinal site adından türetilen sayısal/güncel varyasyon")
     if r.get("technique") == "ct-log":
         why.append("Marka adıyla sertifika alınmış")
     if r.get("technique") == "search-hit":
-        s += 12
+        s += 16
         why.append("Arama sonuçlarında / yönlendirmede çıktı")
     if r.get("technique") == "ad-redirect":
-        s += 22
+        s += 24
         why.append("Sponsorlu / reklam yönlendirmesinde tespit edildi")
     if r.get("technique") == "social-bio-link":
         s += 25
         why.append("Sahte Telegram / sosyal medya hesabının profil linkinde tespit edildi")
-    if r.get("technique") in ("custom-keyword", "typo-keyword"):
-        why.append("Anahtar kelimenizden türetilmiş domain")
+    if r.get("technique") in ("custom-keyword", "typo-keyword", "typo-brand"):
+        why.append("Anahtar kelime veya orijinal domainden türetilmiş sahte aday")
     if r.get("tls_verified") is False:
         why.append("HTTPS sertifikası doğrulanamadı")
-    if r.get("similarity", 0) >= 0.4:
+    if r.get("similarity", 0) >= 0.55:
+        s += 18
+        why.append(f"Sayfa içeriği orijinale %{int(r['similarity'] * 100)} benziyor (sahte kopya sinyali)")
+    elif r.get("similarity", 0) >= 0.4:
         why.append(f"Sayfa içeriği orijinale %{int(r['similarity'] * 100)} benziyor")
     if r.get("has_password"):
         why.append("Şifre/giriş formu var")
     if r.get("has_card"):
         why.append("Kart/IBAN alanı var")
     if r.get("mentions_brand"):
-        why.append("Sayfada marka adı geçiyor")
+        s += 10
+        why.append("Sayfada marka adı geçiyor (sahte bahsetme)")
     if r.get("is_parked"):
         why.append("Park/satış sayfası görünüyor")
     h = HITS.get(r["domain"], 0)
@@ -376,7 +392,14 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
     try:
         domain = dw.normalize_domain(url).removeprefix("www.")
         brand, tld = dw.split_domain(domain)
+        stem, _ = dp.split_brand_and_num(brand)
         own = {domain} | set(own_extra)
+        prof = dp.get_priority_profile(stem or brand)
+        if prof.get("official_domain"):
+            own.add(prof["official_domain"])
+
+        auto_kws = dp.auto_keywords_from_target(url, brand=brand, depth=depth)
+        merged_kws = list(dict.fromkeys(list(keywords or ()) + auto_kws))
 
         samples_all, samples_added = dp.save_fake_samples(FAKE_SAMPLES_FILE, fake_samples_raw, own_domains=own)
         saved_doms = {
@@ -385,12 +408,12 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
             for k in ("domain", "final_domain")
             if item.get(k)
         }
-        extra_q = dp.learned_queries(samples_all, brand=brand, depth=depth)
+        extra_q = dp.learned_queries(samples_all, brand=stem or brand, depth=depth)
 
-        KW[:] = sorted({w for k in keywords for w in k.lower().split() if len(w) >= 3} | {k.lower() for k in keywords})
+        KW[:] = sorted({w for k in merged_kws for w in k.lower().split() if len(w) >= 3} | {k.lower() for k in merged_kws})
         HITS.clear()
         job.update(stage="Orijinal site inceleniyor")
-        page = dw.fetch(domain)
+        page = dw.fetch(url if "://" in url else domain)
         orig_feat = dw.features(page["html"]) if page else None
         if page and page.get("html"):
             orig_feat["text"] = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html_lib.unescape(page["html"]))).strip()
@@ -399,8 +422,8 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
 
         job.update(stage="Telegram, X (Twitter) ve reklam kanallarında taklit hesaplar taranıyor")
         social_res = sw.scan_social_and_ads(
-            brand=brand,
-            keywords=keywords,
+            brand=stem or brand,
+            keywords=merged_kws[:20],
             search_fn=search_keyword_live,
             official_tg_raw=official_tg,
             official_x_raw=official_x,
@@ -410,35 +433,41 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
         social_accounts = social_res["social_accounts"]
 
         search_hits = []
-        if keywords or brand or social_res["extra_web_hits"] or extra_q:
-            effective_kws = list(keywords) if keywords else [brand]
-            job.update(stage="Arama sonuçları, sponsor reklamlar ve yönlendirmeler taranıyor")
+        job.update(stage="Otomatik üretilen anahtar kelimelerle sahte kopyalar, yönlendirmeler ve bahsetmeler taranıyor")
 
-            def _v(h):
-                c = classify_search_hit(h, brand, own, domain)
-                c["keyword"] = h.get("keyword", "")
-                c["listed"] = h.get("listed", False)
-                try:
-                    return dp.verify_hit(c, own, brand, saved_domains=saved_doms, orig_feat=orig_feat)
-                except Exception:
-                    return c
+        def _v(h):
+            c = classify_search_hit(h, stem or brand, own, domain)
+            c["keyword"] = h.get("keyword", "")
+            c["listed"] = h.get("listed", False)
+            try:
+                return dp.verify_hit(c, own, stem or brand, saved_domains=saved_doms, orig_feat=orig_feat)
+            except Exception:
+                return c
 
-            hits = dp.search_all(effective_kws, search_keyword_live, depth=depth, brand=brand, domain=domain, extra_queries=extra_q)
-            seen_urls = {h["url"] for h in hits}
-            for eh in social_res["extra_web_hits"]:
-                u = _clean_search_url(eh.get("url", ""))
-                if u and u not in seen_urls and not sw.extract_social_info(u):
-                    seen_urls.add(u)
-                    hits.append({**eh, "url": u})
+        hits = dp.search_all(
+            merged_kws,
+            search_keyword_live,
+            per_query={1: 10, 2: 15, 3: 20}[depth],
+            depth=depth,
+            brand=stem or brand,
+            domain=domain,
+            extra_queries=extra_q,
+        )
+        seen_urls = {h["url"] for h in hits}
+        for eh in social_res["extra_web_hits"]:
+            u = _clean_search_url(eh.get("url", ""))
+            if u and u not in seen_urls and not sw.extract_social_info(u):
+                seen_urls.add(u)
+                hits.append({**eh, "url": u})
 
-            job.update(stage="Tehdit akışları (OpenPhish, urlscan) taranıyor")
-            hits += [f for f in dp.threat_feeds(brand) if f["url"] not in seen_urls]
-            with ThreadPoolExecutor(max_workers=8) as ex:
-                search_hits = [
-                    x for x in ex.map(_v, hits)
-                    if dp.is_com_domain(x.get("final_domain") or x.get("domain"))
-                ]
-            search_hits.sort(key=lambda x: -x["risk"])
+        job.update(stage="Tehdit akışları (OpenPhish, urlscan) taranıyor")
+        hits += [f for f in dp.threat_feeds(stem or brand) if f["url"] not in seen_urls]
+        with ThreadPoolExecutor(max_workers=10) as ex:
+            search_hits = [
+                x for x in ex.map(_v, hits)
+                if dp.is_com_domain(x.get("final_domain") or x.get("domain"))
+            ]
+        search_hits.sort(key=lambda x: -x["risk"])
 
         if manual:
             job.update(stage="Tarayıcıdan eklenen linkler ve yönlendirmeler inceleniyor")
@@ -450,21 +479,21 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
                 if s_info:
                     sc = sw.classify_social_hit(
                         {"title": s_info["canonical_url"], "url": clean_u, "source": "tarayici", "keyword": "elle"},
-                        brand,
+                        stem or brand,
                         set(social_res["official_tg"]),
                         set(social_res["official_x"]),
                         own,
                     )
                     if sc:
                         social_accounts.append(sc)
-                c = classify_search_hit({"title": clean_u, "url": clean_u, "source": "tarayici"}, brand, own, domain)
+                c = classify_search_hit({"title": clean_u, "url": clean_u, "source": "tarayici"}, stem or brand, own, domain)
                 c["keyword"] = "elle"
                 try:
-                    return dp.verify_hit(c, own, brand, saved_domains=saved_doms, orig_feat=orig_feat)
+                    return dp.verify_hit(c, own, stem or brand, saved_domains=saved_doms, orig_feat=orig_feat)
                 except Exception:
                     return c
 
-            with ThreadPoolExecutor(max_workers=8) as ex:
+            with ThreadPoolExecutor(max_workers=10) as ex:
                 extra_m = [
                     x for x in ex.map(_vm, [u for u in manual if u not in known])
                     if dp.is_com_domain(x.get("final_domain") or x.get("domain"))
@@ -473,30 +502,31 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
             search_hits.sort(key=lambda x: -x["risk"])
             social_accounts.sort(key=lambda x: (-x["risk"], x["platform"], x["handle"]))
 
-        hit_cands = dp.hits_to_candidates(search_hits, brand, own)
+        hit_cands = dp.hits_to_candidates(search_hits, stem or brand, own)
         cands = {d: k for d, k in dw.generate_candidates(domain, extra_tlds=["com"]).items() if dp.is_com_domain(d)}
-        for d, k in dp.learned_candidates(samples_all, brand=brand, own_domains=own, depth=depth).items():
+        for d, k in dp.learned_candidates(samples_all, brand=stem or brand, own_domains=own, depth=depth).items():
             cands.setdefault(d, k)
-        for d, k in dp.keyword_candidates(domain, keywords, depth).items():
+        for d, k in dp.keyword_candidates(domain, merged_kws, depth).items():
             if dp.is_com_domain(d):
                 cands.setdefault(d, k)
         for d, k in hit_cands.items():
             if dp.is_com_domain(d):
                 cands.setdefault(d, k)
-        for kw in keywords:
+        for kw in merged_kws:
             k1, k2 = kw.replace(" ", ""), kw.replace(" ", "-")
-            vs = {k1, k2} if brand in k1 else {brand + k1, k1 + brand, f"{brand}-{k2}", f"{k2}-{brand}"}
+            b_base = stem or brand
+            vs = {k1, k2} if b_base in k1 else {b_base + k1, k1 + b_base, f"{b_base}-{k2}", f"{k2}-{b_base}"}
             for v in vs:
                 d = to_idna(f"{v}.com")
                 if d and d != domain and d not in cands:
                     cands[d] = "custom-keyword"
 
         job.update(stage="Sertifika kayıtları (crt.sh) taranıyor")
-        ct = {d for d in (set(ct_candidates(brand, domain)) | dp.ct_search(brand, dp.tokens(keywords, brand, 1), domain, depth)) if dp.is_com_domain(d)}
-        for d in sorted(ct)[: {1: 400, 2: 1200, 3: 3000}[depth]]:
+        ct = {d for d in (set(ct_candidates(stem or brand, domain)) | dp.ct_search(stem or brand, dp.tokens(merged_kws, stem or brand, 1), domain, depth)) if dp.is_com_domain(d)}
+        for d in sorted(ct)[: {1: 600, 2: 1800, 3: 4000}[depth]]:
             cands.setdefault(d, "ct-log")
 
-        seen_path = REPORTS / f"{brand}_seen.json"
+        seen_path = REPORTS / f"{stem or brand}_seen.json"
         seen = set(json.loads(seen_path.read_text())) if seen_path.exists() else set()
         for o in own:
             cands.pop(o, None)
@@ -512,12 +542,13 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
             "depth": depth,
             "saved_samples": len(samples_all),
             "added_samples": samples_added,
+            "auto_keywords": len(auto_kws),
         }
 
-        job.update(stage="Sahte domain adayları taranıyor", total=len(cands), done=0)
+        job.update(stage="Sahte kopyalar ve yönlendirme adayları taranıyor", total=len(cands), done=0)
         results = []
-        with ThreadPoolExecutor(max_workers=32) as ex:
-            futs = [ex.submit(check, d, k, orig_host, orig_feat, brand, own, fetch_pages) for d, k in cands.items()]
+        with ThreadPoolExecutor(max_workers=40) as ex:
+            futs = [ex.submit(check, d, k, orig_host, orig_feat, stem or brand, own, fetch_pages) for d, k in cands.items()]
             for f in as_completed(futs):
                 rec = f.result()
                 if dp.is_com_domain(rec.get("domain")):
@@ -527,11 +558,11 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
         live = [r for r in results if r.get("resolves") and dp.is_com_domain(r.get("domain"))]
         for r in live:
             r["new"] = r["domain"] not in seen
-        top = sorted(live, key=lambda r: -r["score"])[:80]
+        top = sorted(live, key=lambda r: -r["score"])[:100]
         for r in top:
             r["_rdap"] = r["score"] >= 25
-        job.update(stage="Kayıt tarihi ve kanıtlar inceleniyor")
-        with ThreadPoolExecutor(max_workers=10) as ex:
+        job.update(stage="Kayıt tarihi, yönlendirme geçmişi ve kopya kanıtları inceleniyor")
+        with ThreadPoolExecutor(max_workers=12) as ex:
             list(ex.map(safe_enrich, live))
         dp.apply_cluster_signals(live, clusters)
         dp.apply_safe_browsing(search_hits, live)
@@ -566,7 +597,7 @@ CSV_FIELDS = [
 ]
 
 PAGE = r"""<!doctype html><html lang="tr"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>AegisWatch v2.0 — Marka Taklidi, Bağlantı &amp; Yönlendirme İstihbaratı</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>AegisWatch v2.2 — Sahte Kopya, Yönlendirme &amp; Bahsetme İstihbaratı</title>
 <style>
 :root{--bg:#080b0f;--panel:#0e131b;--panel-2:#151c28;--line:rgba(226,232,240,.11);--line-gold:rgba(212,175,106,.34);
 --ink:#f2f5fa;--mute:#9aa7ba;--gold:#d4af6a;--gold-soft:rgba(212,175,106,.13);--red:#ef6a57;--red-bg:rgba(239,106,87,.16);
@@ -579,13 +610,14 @@ main{max-width:1240px;margin:0 auto;padding:42px 28px 100px}
 .brand{display:flex;align-items:center;gap:16px}
 .mark{width:18px;height:18px;border-radius:5px;background:var(--gold);box-shadow:0 0 22px rgba(212,175,106,.55);flex:none}
 h1{font:700 2rem/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;margin:0;letter-spacing:-.01em}
-.sub{color:var(--mute);font-size:1rem;margin:6px 0 0;max-width:860px}
+.sub{color:var(--mute);font-size:1rem;margin:6px 0 0;max-width:880px}
 .pill{font-size:.85rem;color:var(--gold);background:var(--gold-soft);border:1px solid var(--line-gold);padding:7px 16px;border-radius:999px;font-weight:600}
 form{background:linear-gradient(180deg,var(--panel),#0b1017);border:1px solid var(--line);border-radius:18px;padding:30px;display:grid;gap:22px;box-shadow:0 20px 60px rgba(0,0,0,.35)}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:22px}
 @media(max-width:820px){.grid2{grid-template-columns:1fr}main{padding:26px 16px 80px}h1{font-size:1.5rem}}
 label{font-size:.95rem;font-weight:600;color:#e3e9f3;display:block;margin-bottom:8px}
 .hint{color:var(--mute);font-size:.85rem;margin-top:7px}
+.autoprev{color:var(--gold);font-size:.84rem;margin-top:6px;background:var(--gold-soft);border:1px solid var(--line-gold);border-radius:9px;padding:8px 12px}
 input[type=text]{width:100%;font:inherit;font-size:1.05rem;min-height:54px;padding:13px 16px;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
 input[type=text]::placeholder{color:#5c6a7d}
 input:focus,button:focus,select:focus,textarea:focus{outline:none;border-color:var(--gold);box-shadow:0 0 0 3px rgba(212,175,106,.22)}
@@ -660,23 +692,23 @@ summary{cursor:pointer;font-weight:600;color:var(--gold)}
   <div class="brand">
    <span class="mark" aria-hidden="true"></span>
    <div>
-    <h1>Marka Taklidi, Bağlantı &amp; Yönlendirme İstihbaratı</h1>
-    <p class="sub">AegisWatch v2.0 Final: Yönlendirme rotası, hedef içerik/form kıyaslaması, Telegram/X ve reklam analizi, örnek öğrenme ve geçmiş değişim takibi.</p>
+    <h1>Sahte Kopya, Yönlendirme &amp; Bahsetme İstihbaratı</h1>
+    <p class="sub">Orijinal site adresini yazmanız yeterlidir: sistem giriş, kayıt, güncel adres, komşu sayı kuşağı, sahte bahsetme ve kopya sayfa sorgularını otomatik üretip tarar.</p>
    </div>
   </div>
-  <span class="pill">AegisWatch · v2.0 Final</span>
+  <span class="pill">AegisWatch · v2.2-auto</span>
  </div>
 
  <form id="f">
   <div class="grid2">
    <div>
     <label for="url">Orijinal sitenin güncel adresi</label>
-    <input id="url" type="text" placeholder="https://site.com" autocomplete="off">
-    <div class="hint">Korunacak ana domain veya tam URL.</div>
+    <input id="url" type="text" placeholder="https://maltcasino1749.com/tr veya https://sekabet5566.com/" autocomplete="off">
+    <div class="hint">Sadece orijinal site adresini girin; marka kökü ve sayı kuşağı otomatik çıkarılır.</div>
    </div>
    <div>
     <label for="own">Güncel / güvenilir domainler</label>
-    <input id="own" type="text" placeholder="destek.site.com" autocomplete="off">
+    <input id="own" type="text" placeholder="maltcasino1749.com, sekabet5566.com" autocomplete="off">
     <div class="hint">Virgülle ayırın; size ait adresler riskten düşülür.</div>
    </div>
   </div>
@@ -695,9 +727,10 @@ summary{cursor:pointer;font-weight:600;color:var(--gold)}
   </div>
 
   <div>
-   <label for="kw">Site hakkında aranacak anahtar kelimeler</label>
-   <input id="kw" type="text" placeholder="site giriş, site giriş güncel, site giriş adresi" autocomplete="off">
-   <div class="hint">Virgülle ayırın; site adıyla ve kayıtlı sahte örneklerle birleştirilerek taranır.</div>
+   <label for="kw">Ekstra anahtar kelimeler (isteğe bağlı — boş bırakabilirsiniz)</label>
+   <input id="kw" type="text" placeholder="Boş bırakırsanız sistem otomatik üretir (giriş, kayıt, güncel adres, yeni adres...)" autocomplete="off">
+   <div id="autoprev" class="autoprev" hidden></div>
+   <div class="hint">Orijinal adresi yazdığınızda sistem giriş, kayıt, güncel giriş, yeni adres, destek ve komşu sayı kalıplarını otomatik ekler.</div>
   </div>
 
   <div>
@@ -709,8 +742,8 @@ summary{cursor:pointer;font-weight:600;color:var(--gold)}
   <div class="grid2">
     <div>
      <label for="depth">Tarama derinliği</label>
-     <select id="depth" style="width:100%;min-height:54px"><option value="1">Hızlı: az aday, kısa süre</option><option value="2" selected>Standart: dengeli</option><option value="3">Derin: en çok aday, en uzun süre</option></select>
-     <div class="hint">Derin taramada daha fazla domain varyasyonu, sosyal medya hesabı ve yönlendirme sorgusu taranır.</div>
+     <select id="depth" style="width:100%;min-height:54px"><option value="1">Hızlı: az aday, kısa süre</option><option value="2" selected>Standart: dengeli</option><option value="3">Derin: en çok sorgu &amp; sahte kopya/yönlendirme adayı</option></select>
+     <div class="hint">Derin taramada çok daha fazla arama sorgusu, sayısal kuşak, yönlendirme zinciri ve sahte kopya varyasyonu üretilir.</div>
     </div><div></div>
    </div>
 
@@ -722,7 +755,7 @@ summary{cursor:pointer;font-weight:600;color:var(--gold)}
    </details>
 
    <div class="foot">
-   <label class="chk"><input id="fp" type="checkbox" checked> Sayfa içeriklerini ve benzerliği karşılaştır</label>
+   <label class="chk"><input id="fp" type="checkbox" checked> Sayfa içeriklerini, sahte bahsetmeleri ve kopya benzerliğini karşılaştır</label>
    <button id="go" type="submit">Taramayı başlat</button>
   </div>
  </form>
@@ -740,11 +773,11 @@ summary{cursor:pointer;font-weight:600;color:var(--gold)}
    <span id="engine"></span>
   </div>
   <div class="modstrip">
-   <span class="modchip">Yönlendirme Zinciri: Aktif</span>
-   <span class="modchip">Hedef İçerik &amp; Form Kıyaslama: Aktif</span>
-   <span class="modchip">Telegram / X &amp; Reklam: Aktif</span>
-   <span class="modchip">Geçmiş &amp; Örnek Hafızası: Aktif</span>
-   <span class="modchip">Tehdit İstihbaratı: Aktif</span>
+   <span class="modchip">Otomatik Anahtar Kelime Motoru: Aktif</span>
+   <span class="modchip">Yönlendirme Zinciri &amp; Hedef: Aktif</span>
+   <span class="modchip">Sahte Kopya &amp; Bahsetme Analizi: Aktif</span>
+   <span class="modchip">Sayısal Kuşak &amp; Benzer Domain: Aktif</span>
+   <span class="modchip">Geçmiş &amp; Tehdit İstihbaratı: Aktif</span>
   </div>
 
   <div class="stats" id="stats"></div>
@@ -765,7 +798,7 @@ summary{cursor:pointer;font-weight:600;color:var(--gold)}
 
   <div id="search-sec" hidden>
    <div class="sechead">
-    <h2>Arama sonuçları, sponsor reklamlar ve yönlendirme istihbaratı <span class="t" id="sct"></span></h2>
+    <h2>Arama sonuçları, sahte yönlendirmeler, kopyalar ve bahsetmeler <span class="t" id="sct"></span></h2>
     <select id="sf">
      <option value="all">Tüm sonuçlar</option>
      <option value="danger">Yalnızca tehlikeli</option>
@@ -812,16 +845,30 @@ const $=s=>document.querySelector(s);let job=null,rows=[],srows=[],socrows=[];
 const isCom=d=>String(d||'').trim().toLowerCase().replace(/^www\./,'').endsWith('.com');
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const msg=t=>$('#msg').textContent=t||'';
-function qlinks(){
- const kws=$('#kw').value.split(',').map(s=>s.trim()).filter(Boolean);
- const E=[['Google','https://www.google.com/search?hl=tr&gl=tr&q='],['Bing','https://www.bing.com/search?setlang=tr&q='],['Yahoo','https://search.yahoo.com/search?p='],['DuckDuckGo','https://html.duckduckgo.com/html/?q='],['Telegram','https://www.google.com/search?q=site:t.me+'],['X/Twitter','https://www.google.com/search?q=site:x.com+']];
- $('#qlinks').innerHTML=kws.length?kws.slice(0,6).map(k=>'<div class="qrow"><span class="t">'+esc(k)+':</span>'+E.map(([n,u])=>'<a class="qa" target="_blank" rel="noopener noreferrer" href="'+u+encodeURIComponent(k)+'">'+n+'</a>').join('')+'</div>').join(''):'<span class="t">Önce anahtar kelime kutusunu doldurun.</span>';
+function autoKwsFromInput(){
+ const raw=$('#url').value.trim().toLowerCase().replace(/^https?:\/\//,'').replace(/^www\./,'').split('/')[0].split('.')[0];
+ const m=raw.match(/^([a-z][a-z0-9-]*?)([0-9]{1,6})$/);
+ const stem=m?m[1].replace(/-+$/,''):raw;
+ const num=m?m[2]:'';
+ if(!stem||stem.length<2)return [];
+ const list=[stem+' giriş',stem+' kayıt',stem+' güncel giriş',stem+' yeni giriş',stem+' güncel adres',stem+' yeni adres',stem+' tıkla giriş',stem+' destek',stem+' mobil giriş',stem+' telegram'];
+ if(num)list.unshift(stem+num,stem+' '+num,stem+(+num+1),stem+(+num-1));
+ return list;
 }
-$('#kw').oninput=qlinks;qlinks();
+function qlinks(){
+ const userKws=$('#kw').value.split(',').map(s=>s.trim()).filter(Boolean);
+ const autoKws=autoKwsFromInput();
+ const prev=$('#autoprev');
+ if(autoKws.length){prev.hidden=false;prev.innerHTML='<strong>Otomatik üretilen anahtar kelimeler:</strong> '+esc(autoKws.join(', '))}else{prev.hidden=true}
+ const kws=userKws.length?userKws:autoKws;
+ const E=[['Google','https://www.google.com/search?hl=tr&gl=tr&q='],['Bing','https://www.bing.com/search?setlang=tr&q='],['Yahoo','https://search.yahoo.com/search?p='],['DuckDuckGo','https://html.duckduckgo.com/html/?q='],['Telegram','https://www.google.com/search?q=site:t.me+'],['X/Twitter','https://www.google.com/search?q=site:x.com+']];
+ $('#qlinks').innerHTML=kws.length?kws.slice(0,8).map(k=>'<div class="qrow"><span class="t">'+esc(k)+':</span>'+E.map(([n,u])=>'<a class="qa" target="_blank" rel="noopener noreferrer" href="'+u+encodeURIComponent(k)+'">'+n+'</a>').join('')+'</div>').join(''):'<span class="t">Önce orijinal site adresini girin.</span>';
+}
+$('#url').oninput=qlinks;$('#kw').oninput=qlinks;qlinks();
 $('#f').onsubmit=async e=>{
  e.preventDefault();
  const url=$('#url').value.trim();
- if(!url){msg('Lütfen orijinal sitenin adresini girin (örneğin https://site.com).');return}
+ if(!url){msg('Lütfen orijinal sitenin adresini girin (örneğin https://maltcasino1749.com/tr).');return}
  msg('');$('#go').disabled=true;$('#out').hidden=true;$('#social-sec').hidden=true;$('#search-sec').hidden=true;$('#rp').hidden=true;
  $('#prog').hidden=false;$('#stage').textContent='Başlatılıyor';$('#cnt').textContent='';$('#bar i').style.width='0';
  const r=await fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url,keywords:$('#kw').value,own:$('#own').value,official_tg:$('#tg').value,official_x:$('#tw').value,fake_samples:$('#fakesamples').value,fetch_pages:$('#fp').checked,depth:$('#depth').value,manual:$('#manualurls').value})});
@@ -845,7 +892,7 @@ async function poll(){
  const offTg=(j.official_social?.telegram||[]).map(h=>'@'+h).join(', ');
  const offTw=(j.official_social?.twitter||[]).map(h=>'@'+h).join(', ');
  $('#orig').innerHTML='Hedef: <strong>'+esc(j.original.domain)+'</strong>'+(offTg?' · Resmi TG: <strong>'+esc(offTg)+'</strong>':'')+(offTw?' · Resmi X: <strong>'+esc(offTw)+'</strong>':'');
- $('#engine').innerHTML='Arama Motoru: <strong>'+(j.search_engine||'Bing / DDG / Yahoo')+'</strong>'+(j.stats?' · Kayıtlı örnek: <strong>'+j.stats.saved_samples+'</strong> · Üretilen aday: <strong>'+j.stats.candidates+'</strong> · DNS canlı: <strong>'+j.stats.dns_live+'</strong>':'');
+ $('#engine').innerHTML='Arama Motoru: <strong>'+(j.search_engine||'Bing / DDG / Yahoo')+'</strong>'+(j.stats?' · Oto-kelime: <strong>'+(j.stats.auto_keywords||0)+'</strong> · Kayıtlı örnek: <strong>'+j.stats.saved_samples+'</strong> · Üretilen aday: <strong>'+j.stats.candidates+'</strong> · DNS canlı: <strong>'+j.stats.dns_live+'</strong>':'');
  renderStats();renderSocial();renderSearch();render();$('#out').hidden=false;$('#out').scrollIntoView({behavior:'smooth'});
 }
 function chainHtml(x){
@@ -861,7 +908,7 @@ function renderStats(){
  const hi=rows.filter(r=>r.score>=60&&ok(r)).length;
  const bad=srows.filter(x=>x.status==='danger').length;
  const fakeSoc=socrows.filter(x=>x.status==='danger').length;
- $('#stats').innerHTML=[['Yüksek riskli sahte domain',hi,'danger'],['Sahte Telegram / X hesabı',fakeSoc,'danger'],['Tehlikeli reklam / yönlendirme',bad,'danger'],['İncelenen web & sosyal kayıt',srows.length+socrows.length,'safe']]
+ $('#stats').innerHTML=[['Yüksek riskli sahte domain',hi,'danger'],['Sahte Telegram / X hesabı',fakeSoc,'danger'],['Sahte kopya / yönlendirme / bahsetme',bad,'danger'],['İncelenen web & sosyal kayıt',srows.length+socrows.length,'safe']]
   .map(([l,n,c])=>`<div class="stat ${c}"><b>${n}</b><span>${l}</span></div>`).join('');
 }
 function renderSocial(){
