@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 import re
 import threading
-from urllib.parse import parse_qs, quote_plus, unquote, urlparse
+from urllib.parse import parse_qs, quote_plus, urlparse
 from urllib.request import Request, urlopen
 import uuid
 import webbrowser
@@ -293,7 +293,7 @@ def enrich(r):
         s += 25
         why.append("Sahte Telegram / sosyal medya hesabının profil linkinde tespit edildi")
     if r.get("technique") in ("custom-keyword", "typo-keyword"):
-        why.append("Anahtar kelimenizden türetilmiş .com domain")
+        why.append("Anahtar kelimenizden türetilmiş domain")
     if r.get("tls_verified") is False:
         why.append("HTTPS sertifikası doğrulanamadı")
     if r.get("similarity", 0) >= 0.4:
@@ -484,7 +484,7 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
         cands = {d: k for d, k in cands.items() if ipmap.get(d) and dp.is_com_domain(d)}
         stats = {"candidates": n_cands, "dns_live": len(cands), "depth": depth}
 
-        job.update(stage="Sahte .com domain adayları taranıyor", total=len(cands), done=0)
+        job.update(stage="Sahte domain adayları taranıyor", total=len(cands), done=0)
         results = []
         with ThreadPoolExecutor(max_workers=32) as ex:
             futs = [ex.submit(check, d, k, orig_host, orig_feat, brand, own, fetch_pages) for d, k in cands.items()]
@@ -535,7 +535,7 @@ CSV_FIELDS = [
 ]
 
 PAGE = r"""<!doctype html><html lang="tr"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>Sahte .com Domain, Sosyal Medya &amp; Yönlendirme Taraması</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Sahte Domain, Sosyal Medya &amp; Yönlendirme Taraması</title>
 <style>
 :root{--bg:#080b0f;--panel:#0e131b;--panel-2:#151c28;--line:rgba(226,232,240,.11);--line-gold:rgba(212,175,106,.34);
 --ink:#f2f5fa;--mute:#9aa7ba;--gold:#d4af6a;--gold-soft:rgba(212,175,106,.13);--red:#ef6a57;--red-bg:rgba(239,106,87,.16);
@@ -625,23 +625,23 @@ summary{cursor:pointer;font-weight:600;color:var(--gold)}
   <div class="brand">
    <span class="mark" aria-hidden="true"></span>
    <div>
-    <h1>Sahte .com Domain, Sosyal Medya &amp; Yönlendirme Taraması</h1>
-    <p class="sub">Yalnızca .com uzantılı sahte domainleri, sahte Telegram ve X (Twitter) hesaplarını ve sahte yönlendirmeleri listeler.</p>
+    <h1>Sahte Domain, Sosyal Medya &amp; Yönlendirme Taraması</h1>
+    <p class="sub">Orijinal site, resmi Telegram ve X (Twitter) hesapları üzerinden taklit siteleri, sahte sosyal hesapları, sahte yönlendirmeleri ve sponsorlu reklam tuzaklarını saptar.</p>
    </div>
   </div>
-  <span class="pill">AegisWatch · v1.7 (.com)</span>
+  <span class="pill">AegisWatch · v1.8</span>
  </div>
 
  <form id="f">
   <div class="grid2">
    <div>
     <label for="url">Orijinal sitenin güncel adresi</label>
-    <input id="url" type="text" placeholder="https://bilmemne.com" autocomplete="off">
-    <div class="hint">Korunacak ana .com domain veya tam URL.</div>
+    <input id="url" type="text" placeholder="https://site.com" autocomplete="off">
+    <div class="hint">Korunacak ana domain veya tam URL.</div>
    </div>
    <div>
     <label for="own">Güncel / güvenilir domainler</label>
-    <input id="own" type="text" placeholder="destek.bilmemne.com" autocomplete="off">
+    <input id="own" type="text" placeholder="destek.site.com" autocomplete="off">
     <div class="hint">Virgülle ayırın; size ait adresler riskten düşülür.</div>
    </div>
   </div>
@@ -661,23 +661,23 @@ summary{cursor:pointer;font-weight:600;color:var(--gold)}
 
   <div>
    <label for="kw">Site hakkında aranacak anahtar kelimeler</label>
-   <input id="kw" type="text" placeholder="bilmemne giriş, bilmemne kampanya, bilmemne destek" autocomplete="off">
-   <div class="hint">Virgülle ayırın; site adıyla birleştirilerek yalnızca .com taklit domainler, sahte Telegram/X hesapları ve yönlendirmeler taranır.</div>
+   <input id="kw" type="text" placeholder="site giriş, site giriş güncel, site giriş adresi" autocomplete="off">
+   <div class="hint">Virgülle ayırın; site adıyla birleştirilerek taklit domainler, sahte Telegram/X hesapları, sahte yönlendirmeler ve sponsorlu reklamlar taranır.</div>
   </div>
 
   <div class="grid2">
     <div>
      <label for="depth">Tarama derinliği</label>
      <select id="depth" style="width:100%;min-height:54px"><option value="1">Hızlı: az aday, kısa süre</option><option value="2" selected>Standart: dengeli</option><option value="3">Derin: en çok aday, en uzun süre</option></select>
-     <div class="hint">Derin taramada daha fazla .com varyasyonu, sosyal medya hesabı ve yönlendirme sorgusu taranır.</div>
+     <div class="hint">Derin taramada daha fazla domain varyasyonu, sosyal medya hesabı ve yönlendirme sorgusu taranır.</div>
     </div><div></div>
    </div>
 
    <details id="manual">
     <summary>Tarayıcıdan bulduğum linkleri / hesapları yapıştır ve kontrol et (isteğe bağlı)</summary>
-    <div class="hint" style="margin:10px 0">Aşağıdaki arama motoru bağlantıları sorgunu tarayıcıda açar. Bulduğun sahte .com siteleri, yönlendirmeleri veya Telegram/X linklerini aşağıya yapıştır.</div>
+    <div class="hint" style="margin:10px 0">Aşağıdaki arama motoru bağlantıları sorgunu tarayıcıda açar. Bulduğun sahte siteleri, yönlendirmeleri veya Telegram/X linklerini aşağıya yapıştır.</div>
     <div id="qlinks"></div>
-    <textarea id="manualurls" rows="5" placeholder="Her satıra bir link veya .com domain&#10;https://sahte-bilmemne.com/giris&#10;https://t.me/sahtekanal&#10;https://x.com/sahtehesap"></textarea>
+    <textarea id="manualurls" rows="5" placeholder="Her satıra bir link veya domain&#10;https://sahte-site.com/giris&#10;https://t.me/sahtekanal&#10;https://x.com/sahtehesap"></textarea>
    </details>
 
    <div class="foot">
@@ -717,7 +717,7 @@ summary{cursor:pointer;font-weight:600;color:var(--gold)}
 
   <div id="search-sec" hidden>
    <div class="sechead">
-    <h2>Arama sonuçları, sponsor reklamlar ve .com yönlendirme kontrolü <span class="t" id="sct"></span></h2>
+    <h2>Arama sonuçları, sponsor reklamlar ve yönlendirme kontrolü <span class="t" id="sct"></span></h2>
     <select id="sf">
      <option value="all">Tüm sonuçlar</option>
      <option value="danger">Yalnızca tehlikeli</option>
@@ -732,15 +732,15 @@ summary{cursor:pointer;font-weight:600;color:var(--gold)}
   <div class="tools">
    <label class="t" for="min">Filtre:</label>
    <select id="min">
-    <option value="0">Tüm kayıtlı .com domainler</option>
-    <option value="25" selected>Benzer / şüpheli .com domainler (25+)</option>
+    <option value="0">Tüm kayıtlı domainler</option>
+    <option value="25" selected>Benzer / şüpheli domainler (25+)</option>
     <option value="35">Orta ve yüksek risk (35+)</option>
     <option value="60">Yalnızca yüksek risk (60+)</option>
    </select>
    <button class="ghost" id="copy" type="button">Adresleri kopyala</button>
    <button class="ghost" id="csv" type="button">CSV indir</button>
   </div>
-  <div class="wrap"><table><thead><tr><th>Risk</th><th>.com Adres</th><th>Teknik</th><th>Benzerlik</th><th>Kanıtlar</th><th></th></tr></thead><tbody id="rows"></tbody></table></div>
+  <div class="wrap"><table><thead><tr><th>Risk</th><th>Adres</th><th>Teknik</th><th>Benzerlik</th><th>Kanıtlar</th><th></th></tr></thead><tbody id="rows"></tbody></table></div>
 
   <section id="rp" hidden>
    <h2 id="rh" style="margin-top:0"></h2>
@@ -766,13 +766,13 @@ const msg=t=>$('#msg').textContent=t||'';
 function qlinks(){
  const kws=$('#kw').value.split(',').map(s=>s.trim()).filter(Boolean);
  const E=[['Google','https://www.google.com/search?hl=tr&gl=tr&q='],['Bing','https://www.bing.com/search?setlang=tr&q='],['Yahoo','https://search.yahoo.com/search?p='],['DuckDuckGo','https://html.duckduckgo.com/html/?q='],['Telegram','https://www.google.com/search?q=site:t.me+'],['X/Twitter','https://www.google.com/search?q=site:x.com+']];
- $('#qlinks').innerHTML=kws.length?kws.slice(0,6).map(k=>'<div class="qrow"><span class="t">'+esc(k+' .com')+':</span>'+E.map(([n,u])=>'<a class="qa" target="_blank" rel="noopener noreferrer" href="'+u+encodeURIComponent(k+' .com')+'">'+n+'</a>').join('')+'</div>').join(''):'<span class="t">Önce anahtar kelime kutusunu doldurun.</span>';
+ $('#qlinks').innerHTML=kws.length?kws.slice(0,6).map(k=>'<div class="qrow"><span class="t">'+esc(k)+':</span>'+E.map(([n,u])=>'<a class="qa" target="_blank" rel="noopener noreferrer" href="'+u+encodeURIComponent(k)+'">'+n+'</a>').join('')+'</div>').join(''):'<span class="t">Önce anahtar kelime kutusunu doldurun.</span>';
 }
 $('#kw').oninput=qlinks;qlinks();
 $('#f').onsubmit=async e=>{
  e.preventDefault();
  const url=$('#url').value.trim();
- if(!url){msg('Lütfen orijinal sitenin .com adresini girin (örneğin https://bilmemne.com).');return}
+ if(!url){msg('Lütfen orijinal sitenin adresini girin (örneğin https://site.com).');return}
  msg('');$('#go').disabled=true;$('#out').hidden=true;$('#social-sec').hidden=true;$('#search-sec').hidden=true;$('#rp').hidden=true;
  $('#prog').hidden=false;$('#stage').textContent='Başlatılıyor';$('#cnt').textContent='';$('#bar i').style.width='0';
  const r=await fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url,keywords:$('#kw').value,own:$('#own').value,official_tg:$('#tg').value,official_x:$('#tw').value,fetch_pages:$('#fp').checked,depth:$('#depth').value,manual:$('#manualurls').value})});
@@ -795,7 +795,7 @@ async function poll(){
  const offTg=(j.official_social?.telegram||[]).map(h=>'@'+h).join(', ');
  const offTw=(j.official_social?.twitter||[]).map(h=>'@'+h).join(', ');
  $('#orig').innerHTML='Hedef: <strong>'+esc(j.original.domain)+'</strong>'+(offTg?' · Resmi TG: <strong>'+esc(offTg)+'</strong>':'')+(offTw?' · Resmi X: <strong>'+esc(offTw)+'</strong>':'');
- $('#engine').innerHTML='Arama Motoru: <strong>'+(j.search_engine||'Bing / Yahoo / DDG')+'</strong>'+(j.stats?' · Üretilen .com aday: <strong>'+j.stats.candidates+'</strong> · DNS canlı: <strong>'+j.stats.dns_live+'</strong>':'');
+ $('#engine').innerHTML='Arama Motoru: <strong>'+(j.search_engine||'Bing / DDG / Yahoo')+'</strong>'+(j.stats?' · Üretilen aday: <strong>'+j.stats.candidates+'</strong> · DNS canlı: <strong>'+j.stats.dns_live+'</strong>':'');
  renderStats();renderSocial();renderSearch();render();$('#out').hidden=false;$('#out').scrollIntoView({behavior:'smooth'});
 }
 function chainHtml(x){
@@ -807,7 +807,7 @@ function renderStats(){
  const hi=rows.filter(r=>r.score>=60&&ok(r)).length;
  const bad=srows.filter(x=>x.status==='danger').length;
  const fakeSoc=socrows.filter(x=>x.status==='danger').length;
- $('#stats').innerHTML=[['Yüksek riskli sahte .com domain',hi,'danger'],['Sahte Telegram / X hesabı',fakeSoc,'danger'],['Tehlikeli .com reklam / yönlendirme',bad,'danger'],['İncelenen .com & sosyal kayıt',srows.length+socrows.length,'safe']]
+ $('#stats').innerHTML=[['Yüksek riskli sahte domain',hi,'danger'],['Sahte Telegram / X hesabı',fakeSoc,'danger'],['Tehlikeli reklam / yönlendirme',bad,'danger'],['İncelenen web & sosyal kayıt',srows.length+socrows.length,'safe']]
   .map(([l,n,c])=>`<div class="stat ${c}"><b>${n}</b><span>${l}</span></div>`).join('');
 }
 function renderSocial(){
@@ -848,7 +848,7 @@ const col=s=>s>=60?'var(--red)':s>=30?'var(--amber)':'var(--grey)';
 const shown=()=>rows.filter(r=>isCom(r.domain)&&r.score>=+$('#min').value&&!r.redirects_to_original);
 function render(){
  const v=shown();
- $('#sum').textContent=v.length?`Sahte .com domain adayları (${v.length})`:'Sahte .com domain adayları (0)';
+ $('#sum').textContent=v.length?`Sahte domain adayları (${v.length})`:'Sahte domain adayları (0)';
  $('#rows').innerHTML=v.map(r=>`<tr>
   <td><span class="rk" style="--c:${col(r.score)}">${r.score}</span></td>
   <td><span class="dom">${esc(r.domain)}</span>${r.new?'<span class="new">yeni</span>':''}${r.final_url?'<div class="t">'+esc(r.final_url)+'</div>':''}${r.has_password?'<div class="t">şifre formu tespit edildi</div>':''}</td>
@@ -856,7 +856,7 @@ function render(){
   <td>${((r.similarity||0)*100).toFixed(0)}%</td>
   <td class="t">${(r.why||[]).map(esc).join('<br>')||esc(r.notes)}${r.title?'<br><i>'+esc(r.title)+'</i>':''}</td>
   <td><button class="ghost" data-d="${esc(r.domain)}">Şikayet hazırla</button></td>
- </tr>`).join('') || '<tr><td colspan="6" class="t">Seçilen risk filtresiyle eşleşen .com kayıt bulunamadı.</td></tr>';
+ </tr>`).join('') || '<tr><td colspan="6" class="t">Seçilen risk filtresiyle eşleşen kayıt bulunamadı.</td></tr>';
 }
 $('#min').onchange=()=>{render();renderStats()};
 let cur='';
