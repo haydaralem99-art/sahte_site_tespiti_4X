@@ -928,7 +928,7 @@ def safe_browsing(urls):
     bad = set()
     for i in range(0, len(urls), 400):
         body = {
-            "client": {"clientId": "aegiswatch", "clientVersion": "1.5"},
+            "client": {"clientId": "aegiswatch", "clientVersion": "2.0"},
             "threatInfo": {
                 "threatTypes": ["MALWARE", "SOCIAL_ENGINEERING", "UNWANTED_SOFTWARE", "POTENTIALLY_HARMFUL_APPLICATION"],
                 "platformTypes": ["ANY_PLATFORM"],
