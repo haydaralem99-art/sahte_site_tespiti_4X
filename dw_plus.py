@@ -77,6 +77,16 @@ def _clean_url(href):
     return f"{p.scheme}://{p.hostname.lower()}{p.path or '/'}" + (f"?{p.query}" if p.query else "")
 
 
+def _host_ip(hostname):
+    if not hostname:
+        return ""
+    try:
+        infos = _s.getaddrinfo(hostname, None, type=_s.SOCK_STREAM)
+        return sorted({i[4][0].split("%")[0] for i in infos})[0] if infos else ""
+    except Exception:
+        return ""
+
+
 def load_fake_samples(path):
     p = Path(path)
     if not p.exists():
@@ -202,20 +212,23 @@ def learned_candidates(samples, brand="", own_domains=(), depth=2):
     return dict(list(out.items())[:cap])
 
 
-def trace(url, max_hops=8, timeout=6, allow_private=False):
+def trace_detailed(url, max_hops=8, timeout=6, allow_private=False):
     clean = _clean_url(url)
     if not clean:
-        return [{"url": str(url), "host": host_of(url), "how": "invalid"}]
+        h = host_of(url)
+        return [{"url": str(url), "host": h, "ip": _host_ip(h) if allow_private else "", "how": "invalid", "status": 0}]
     url = clean
     chain, seen, how = [], set(), "start"
     for _ in range(max_hops):
         p = urlparse(url)
-        entry = {"url": url, "host": host_of(url), "how": how}
+        h = host_of(url)
+        ip = ""
+        is_pub = bool(p.hostname) and (allow_private or dw._public_host(p.hostname))
+        if is_pub:
+            ip = _host_ip(p.hostname)
+        entry = {"url": url, "host": h, "ip": ip, "how": how, "status": 0}
         chain.append(entry)
-        if p.scheme not in ("http", "https") or not p.hostname:
-            entry["how"] = "blocked"
-            break
-        if not allow_private and not dw._public_host(p.hostname):
+        if p.scheme not in ("http", "https") or not p.hostname or not is_pub:
             entry["how"] = "blocked"
             break
         if url in seen:
@@ -234,8 +247,10 @@ def trace(url, max_hops=8, timeout=6, allow_private=False):
                 },
             )
             r = _opener.open(req, timeout=timeout)
+            entry["status"] = getattr(r, "status", 200) or 200
             body = r.read(80_000).decode("utf-8", "replace")
         except HTTPError as e:
+            entry["status"] = e.code
             loc = e.headers.get("Location")
             if 300 <= e.code < 400 and loc:
                 nxt, how = _clean_url(urljoin(url, loc)) or urljoin(url, loc), f"http{e.code}"
@@ -263,6 +278,10 @@ def trace(url, max_hops=8, timeout=6, allow_private=False):
     return chain
 
 
+def trace(url, max_hops=8, timeout=6, allow_private=False):
+    return [{"url": c["url"], "host": c["host"], "how": c["how"]} for c in trace_detailed(url, max_hops, timeout, allow_private)]
+
+
 def judge(chain, own):
     hosts = [c["host"] for c in chain if c["host"]]
     start, final = (hosts[0] if hosts else ""), (hosts[-1] if hosts else "")
@@ -276,10 +295,43 @@ def judge(chain, own):
     }
 
 
+def _attach_intel(hit, brand, j, ch_detail, evidence):
+    b = (brand or "").strip()
+    target_dom = hit.get("final_domain") or j["start"]
+    hit["target_brand"] = b or target_dom
+    hit["redirected_host"] = target_dom if (j["start"] and target_dom and j["start"] != target_dom) else ""
+    hit["hops"] = j["hops"]
+    hit["route_steps"] = [
+        {
+            "step": idx + 1,
+            "how": c.get("how", "start"),
+            "url": c.get("url", ""),
+            "host": c.get("host", ""),
+            "ip": c.get("ip", ""),
+            "status": c.get("status", 0),
+        }
+        for idx, c in enumerate(ch_detail or ())
+    ]
+    hit["evidence"] = list(dict.fromkeys(e for e in (evidence or ()) if e))
+    st = hit.get("status", "safe")
+    rk = int(hit.get("risk", 0) or 0)
+    if st == "danger" and rk >= 85:
+        hit["intel_class"] = "Kanıtlanmış / Yüksek Riskli"
+    elif st == "danger" or st == "warning":
+        hit["intel_class"] = "İncelenmesi Gereken"
+    else:
+        hit["intel_class"] = "Güvenilir / Marka Dışı"
+    return hit
+
+
 def verify_hit(hit, own, brand=None, saved_domains=None):
-    ch = trace(hit["url"])
+    ch_detail = trace_detailed(hit["url"])
+    ch = [{"url": c["url"], "host": c["host"], "how": c["how"]} for c in ch_detail]
     j = judge(ch, own)
-    hit["chain"] = [f'{c["how"]}: {c["url"]}' for c in ch]
+    hit["chain"] = [
+        f'{c["how"]}: {c["url"]}' + (f' [{c["ip"]}]' if c.get("ip") else "")
+        for c in ch_detail
+    ]
     hit["final_domain"] = j["final"] or host_of(hit["url"])
     hit["final_url"] = ch[-1]["url"] if ch else hit["url"]
     b = (brand or "").lower()
@@ -293,8 +345,14 @@ def verify_hit(hit, own, brand=None, saved_domains=None):
     src = str(hit.get("source", ""))
     is_ad = src.endswith("-reklam")
     is_social_bio = src == "telegram-bio-link"
+    ev = []
+    if hit.get("reason"):
+        ev.append(hit["reason"])
+    if j["hops"] > 0:
+        ev.append(f"{j['hops']} adımlı yönlendirme zinciri ({j['start']} -> {target_dom})")
 
     if j["start_trusted"] and not j["final_trusted"]:
+        ev.append("Güvenilir başlangıç adresinden dış hedefe yönlenme")
         hit.update(
             status="danger",
             risk=95,
@@ -302,6 +360,7 @@ def verify_hit(hit, own, brand=None, saved_domains=None):
             reason=f"{j['start']} -> {target_dom} ({hit['final_url']}) yönlendirmesi tespit edildi.",
         )
     elif not j["start_trusted"] and j["final_trusted"] and j["hops"]:
+        ev.append("Son hedef resmi/güvenilir domain")
         hit.update(
             status="safe",
             risk=5,
@@ -309,6 +368,7 @@ def verify_hit(hit, own, brand=None, saved_domains=None):
             reason=f"{j['start']} -> {target_dom} (resmi site).",
         )
     elif matched_saved and not j["final_trusted"]:
+        ev.append("Kaydedilmiş sahte örnek/yönlendirme domaini ile eşleşme")
         hit.update(
             status="danger",
             risk=96,
@@ -316,6 +376,10 @@ def verify_hit(hit, own, brand=None, saved_domains=None):
             reason=f"Önceden kaydedilen sahte site/yönlendirme kalıbıyla eşleşti: {j['start']} -> {target_dom} ({hit['final_url']}).",
         )
     elif redirected_away and (has_brand or has_lure):
+        if has_brand:
+            ev.append(f"Marka ({b}) ifadesiyle farklı hedefe yönlenme")
+        if has_lure:
+            ev.append("Giriş / güncel adres / tıkla tuzağı ifadesi")
         hit.update(
             status="danger",
             risk=94,
@@ -323,6 +387,7 @@ def verify_hit(hit, own, brand=None, saved_domains=None):
             reason=f"Marka/giriş çağrısı yapılan {j['start']} bağlantısı farklı siteye ({target_dom} / {hit['final_url']}) yönleniyor.",
         )
     elif is_social_bio and not j["final_trusted"]:
+        ev.append("Sosyal hesap profilinden dış hedefe çıkış")
         hit.update(
             status="danger",
             risk=94,
@@ -330,6 +395,7 @@ def verify_hit(hit, own, brand=None, saved_domains=None):
             reason=f"Sahte Telegram hesabından çıkan link {target_dom} ({hit['final_url']}) adresine gidiyor.",
         )
     elif is_ad and not j["final_trusted"]:
+        ev.append("Sponsorlu reklamdan dış hedefe yönlenme")
         hit.update(
             status="danger",
             risk=92,
@@ -337,6 +403,7 @@ def verify_hit(hit, own, brand=None, saved_domains=None):
             reason=f"Sponsorlu reklam {target_dom} ({hit['final_url']}) adresine yönleniyor.",
         )
     elif b and not j["final_trusted"] and (b in target_dom or b in hit["final_url"].lower()):
+        ev.append(f"Hedef adres/URL içinde marka ({b}) geçiyor")
         hit.update(
             status="danger",
             risk=90,
@@ -344,18 +411,20 @@ def verify_hit(hit, own, brand=None, saved_domains=None):
             reason=f"Marka ({b}) ile ilişkili hedef adres: {target_dom} ({hit['final_url']}).",
         )
     elif redirected_away:
+        ev.append("Farklı alan adına yönlendirme")
         hit["risk"] = max(hit.get("risk", 0), 58)
         hit["status"] = "warning"
         hit["label"] = "DIŞ YÖNLENDİRME"
         hit["reason"] = f"{j['start']} -> {target_dom} ({hit['final_url']}) yönlendirmesi bulundu."
     if hit.get("listed") and not j["final_trusted"]:
+        ev.append(f"{hit.get('source')} tehdit listesinde kayıtlı")
         hit.update(
             status="danger",
             risk=max(hit.get("risk", 0), 92),
             label="TEHDİT LİSTESİNDEKİ SİTE",
             reason=f"{hit.get('source')} listesinde kayıtlı adres: {target_dom} ({hit['final_url']}).",
         )
-    return hit
+    return _attach_intel(hit, brand, j, ch_detail, ev)
 
 
 _FINAL = {getattr(_s, n, None) for n in ("EAI_NONAME", "EAI_NODATA")} | {11001, 11004}
