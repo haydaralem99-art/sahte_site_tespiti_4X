@@ -19,6 +19,7 @@ import webbrowser
 
 import domain_watch as dw
 import dw_plus as dp
+import llm_helper as ai
 import social_watch as sw
 
 
@@ -62,7 +63,7 @@ M_LOGO_SVG = """<svg class="m-emblem" viewBox="0 0 120 96" width="54" height="44
     <linearGradient id="mRightTop" x1="100%" y1="0%" x2="0%" y2="100%">
       <stop offset="0%" stop-color="#ffe46b"/>
       <stop offset="55%" stop-color="#ffc812"/>
-      <stop offset="100%" stop-color="#e59800"/>
+      <stop offset="100%" stop-color="#e89e00"/>
     </linearGradient>
     <linearGradient id="mRightLeg" x1="100%" y1="0%" x2="0%" y2="100%">
       <stop offset="0%" stop-color="#ffd22e"/>
@@ -452,6 +453,18 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
             if item.get(k)
         }
         extra_q = dp.learned_queries(samples_all, brand=stem, depth=depth)
+        ai_provider_used = ""
+        if ai.active_ai_providers():
+            job.update(stage="Yapay zeka ile niş arama sorguları üretiliyor")
+            ai_qs, ai_provider_used = ai.generate_niche_queries(
+                brand=stem,
+                domain=domain,
+                num_hint=str(prof.get("num_hint", "")),
+                sample_domains=sorted(saved_doms),
+                depth=depth,
+            )
+            if ai_qs:
+                extra_q = list(dict.fromkeys(list(extra_q) + ai_qs))
 
         KW[:] = sorted({w for k in merged_kws for w in k.lower().split() if len(w) >= 3} | {k.lower() for k in merged_kws})
         HITS.clear()
@@ -614,12 +627,18 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
             list(ex.map(safe_enrich, live))
         dp.apply_cluster_signals(live, clusters)
         dp.apply_safe_browsing(search_hits, live)
+        if ai.active_ai_providers():
+            job.update(stage="Yapay zeka ile bulgular ve sahte kopya/yönlendirme kanıtları değerlendiriliyor")
+            rev_prov = ai.review_threats_with_ai(stem, domain, search_hits, live)
+            if rev_prov:
+                ai_provider_used = rev_prov
         dp.record_and_diff_history(INTEL_HISTORY_FILE, search_hits + live)
         search_hits.sort(key=lambda x: -x["risk"])
         live.sort(key=lambda r: -r["score"])
         seen_path.write_text(json.dumps(sorted(seen | {r["domain"] for r in live})))
 
         google_enabled = bool(os.environ.get("GOOGLE_API_KEY") and os.environ.get("GOOGLE_CX"))
+        ai_label = ai_provider_used or (", ".join(ai.active_ai_providers()) if ai.active_ai_providers() else "Kapalı")
         job.update(
             status="done",
             stage="Tamamlandı",
@@ -628,7 +647,8 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
             social_accounts=social_accounts,
             official_social={"telegram": social_res["official_tg"], "twitter": social_res["official_x"]},
             google_api_active=google_enabled,
-            search_engine=dp.source_summary(search_hits),
+            ai_active=ai_label,
+            search_engine=dp.source_summary(search_hits) + f" | YZ: {ai_label}",
             stats=stats,
             original={"domain": domain, "title": orig_feat["title"] if orig_feat else ""},
         )
@@ -830,7 +850,7 @@ summary{cursor:pointer;font-weight:600;color:var(--gold)}
    <span class="modchip">Geniş Sayı Kuşağı (-6..+25): Aktif</span>
    <span class="modchip">Yönlendirme &amp; Köprü Zinciri: Aktif</span>
    <span class="modchip">Sahte Kopya &amp; Bahsetme Analizi: Aktif</span>
-   <span class="modchip">Geçmiş &amp; Tehdit İstihbaratı: Aktif</span>
+   <span class="modchip">Yapay Zeka &amp; Tehdit İstihbaratı: Aktif</span>
   </div>
 
   <div class="stats" id="stats"></div>
@@ -1006,7 +1026,7 @@ function renderSearch(){
    <h3>${esc(targetDom||targetUrl)}</h3>
    <div class="dom">Bağlantı: ${esc(targetUrl)}</div>
    ${x.url&&x.final_url&&x.url!==x.final_url?'<div class="dom">İlk adres: '+esc(x.url)+' &rarr; Hedef: '+esc(x.final_url)+'</div>':''}
-   ${x.target_brand?'<div class="t" style="margin-top:6px">Taklit/hedef marka: <strong>'+esc(x.target_brand)+'</strong>'+(x.redirected_host?' · Yönlenilen domain: <strong>'+esc(x.redirected_host)+'</strong>':'')+(typeof x.hops==='number'?' · Adım: <strong>'+x.hops+'</strong>':'')+(x.first_seen?' · İlk görülme: <strong>'+esc(x.first_seen)+'</strong>':'')+'</div>':''}
+   ${x.target_brand?'<div class="t" style="margin-top:6px">Taklit/hedef marka: <strong>'+esc(x.target_brand)+'</strong>'+(x.redirected_host?' · Yönlenilen domain: <strong>'+esc(x.redirected_host)+'</strong>':'')+(typeof x.hops==='number'?' · Adım: <strong>'+esc(x.hops)+'</strong>':'')+(x.first_seen?' · İlk görülme: <strong>'+esc(x.first_seen)+'</strong>':'')+'</div>':''}
    <p class="why">${esc(x.reason)}</p>${evHtml(x)}${chainHtml(x)}
    <div class="t" style="margin-top:10px">Sorgu: ${esc(x.keyword||'-')}</div></article>`;
  }).join('')||'<p class="t">Bu filtreyle eşleşen sonuç yok.</p>';
