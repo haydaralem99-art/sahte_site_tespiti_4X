@@ -38,6 +38,7 @@ REPORTS = _reports_dir()
 REPORTED = REPORTS / "reported.json"
 FAKE_SAMPLES_FILE = REPORTS / "fake_samples.json"
 INTEL_HISTORY_FILE = REPORTS / "intel_history.json"
+LOGO_FILE = Path(__file__).resolve().parent / "logo.svg"
 OK_DOM = re.compile(r"(?=.{3,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 KW, HITS = [], {}
@@ -607,7 +608,9 @@ CSV_FIELDS = [
 ]
 
 PAGE = r"""<!doctype html><html lang="tr"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>AegisWatch v2.3 — Kilitli Hedef &amp; Kuşak Geçiş İstihbaratı</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="/logo.svg">
+<title>AegisWatch v2.3 — Kilitli Hedef &amp; Kuşak Geçiş İstihbaratı</title>
 <style>
 :root{--bg:#080b0f;--panel:#0e131b;--panel-2:#151c28;--line:rgba(226,232,240,.11);--line-gold:rgba(212,175,106,.34);
 --ink:#f2f5fa;--mute:#9aa7ba;--gold:#d4af6a;--gold-soft:rgba(212,175,106,.13);--red:#ef6a57;--red-bg:rgba(239,106,87,.16);
@@ -617,8 +620,9 @@ html{font-size:17px}
 body{margin:0;background:radial-gradient(1000px 520px at 50% -12%,rgba(212,175,106,.11),transparent 62%),var(--bg);color:var(--ink);font:1rem/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;-webkit-font-smoothing:antialiased}
 main{max-width:1240px;margin:0 auto;padding:42px 28px 100px}
 .top{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:28px;padding-bottom:22px;border-bottom:1px solid var(--line);flex-wrap:wrap}
-.brand{display:flex;align-items:center;gap:16px}
-.mark{width:18px;height:18px;border-radius:5px;background:var(--gold);box-shadow:0 0 22px rgba(212,175,106,.55);flex:none}
+.brand{display:flex;align-items:center;gap:18px}
+.brand-logo-wrap{display:flex;align-items:center;justify-content:center;height:66px;min-width:92px;padding:6px 12px;border-radius:14px;background:var(--panel);border:1px solid var(--line-gold);box-shadow:0 8px 24px rgba(0,0,0,.35);flex:none}
+.brand-logo-wrap img{max-height:100%;max-width:116px;width:auto;height:auto;object-fit:contain;display:block}
 h1{font:700 2rem/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;margin:0;letter-spacing:-.01em}
 .sub{color:var(--mute);font-size:1rem;margin:6px 0 0;max-width:880px}
 .pill{font-size:.85rem;color:var(--gold);background:var(--gold-soft);border:1px solid var(--line-gold);padding:7px 16px;border-radius:999px;font-weight:600}
@@ -700,7 +704,9 @@ summary{cursor:pointer;font-weight:600;color:var(--gold)}
 </style></head><body><main>
  <div class="top">
   <div class="brand">
-   <span class="mark" aria-hidden="true"></span>
+   <div class="brand-logo-wrap">
+    <img src="/logo.svg" alt="Platform Logosu" onerror="this.onerror=null;this.src='data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%27http%3A//www.w3.org/2000/svg%27%20viewBox%3D%270%200%2064%2064%27%3E%3Cpolygon%20points%3D%2712%2C10%2022%2C16%2032%2C30%2022%2C26%27%20fill%3D%27%23ffd55a%27/%3E%3Cpolygon%20points%3D%2712%2C10%2022%2C26%2022%2C52%2012%2C54%27%20fill%3D%27%23d4af6a%27/%3E%3Cpolygon%20points%3D%2752%2C10%2042%2C16%2032%2C30%2042%2C26%27%20fill%3D%27%23ffd55a%27/%3E%3Cpolygon%20points%3D%2752%2C10%2042%2C26%2042%2C52%2052%2C54%27%20fill%3D%27%23d4af6a%27/%3E%3C/svg%3E'">
+   </div>
    <div>
     <h1>Kilitli Hedef &amp; Kuşak Geçiş İstihbaratı</h1>
     <p class="sub">Yalnızca tanımlı hedefler (maltcasino, dumanbet, sekabet, pinbahis, asyabahis, olabahis) için geniş sayısal kuşak, yönlendirme, sahte kopya ve bahsetme analizi yürütülür.</p>
@@ -1014,6 +1020,10 @@ class Handler(BaseHTTPRequestHandler):
         job = JOBS.get(parse_qs(u.query).get("id", [""])[0])
         if u.path == "/":
             return self.send(PAGE, "text/html")
+        if u.path in ("/logo.svg", "/static/logo.svg"):
+            if LOGO_FILE.exists():
+                return self.send(LOGO_FILE.read_bytes(), "image/svg+xml")
+            return self.send('{"error":"logo bulunamadı"}', code=404)
         dom = parse_qs(u.query).get("domain", [""])[0]
         if u.path == "/api/alive" and valid_domain(dom):
             return self.send(json.dumps({"alive": bool(dw.resolve(valid_domain(dom)))}))
