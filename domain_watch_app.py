@@ -756,12 +756,12 @@ summary{cursor:pointer;font-weight:600;color:var(--gold)}
   <div class="grid2">
    <div>
     <label for="url">Orijinal sitenin güncel adresi</label>
-    <input id="url" type="text" placeholder="https://maltcasino1749.com/tr" autocomplete="off">
+    <input id="url" type="text" placeholder="site.com" autocomplete="off">
     <div class="hint">Tanımlı platform adreslerinden birini girin; kuşak ve kök otomatik kilitlenir.</div>
    </div>
    <div>
     <label for="own">Güncel / güvenilir domainler</label>
-    <input id="own" type="text" placeholder="maltcasino1749.com, sekabet5567.com" autocomplete="off">
+    <input id="own" type="text" placeholder="site1.com, site2.com" autocomplete="off">
     <div class="hint">Virgülle ayırın; size ait adresler riskten düşülür.</div>
    </div>
   </div>
@@ -898,6 +898,16 @@ const $=s=>document.querySelector(s);let job=null,rows=[],srows=[],socrows=[];
 const isCom=d=>String(d||'').trim().toLowerCase().replace(/^www\./,'').endsWith('.com');
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const msg=t=>$('#msg').textContent=t||'';
+function truncVariants(stem){
+ const s=String(stem||'').toLowerCase().replace(/[^a-z0-9]/g,'');
+ if(s.length<5)return [];
+ const out=[s.slice(0,-1)];
+ for(let i=2;i<s.length-1;i++){
+  const c=s.slice(0,i)+s.slice(i+1);
+  if(c.length>=4&&!out.includes(c)&&c!==s)out.push(c);
+ }
+ return out.slice(0,4);
+}
 function autoKwsFromInput(){
  const raw=$('#url').value.trim().toLowerCase().replace(/^https?:\/\//,'').replace(/^www\./,'').split('/')[0].split('.')[0];
  const m=raw.match(/^([a-z][a-z0-9-]*?)([0-9]{1,6})$/);
@@ -906,7 +916,10 @@ function autoKwsFromInput(){
  if(!stem||stem.length<2)return [];
  const list=[stem+' giriş',stem+' kayıt',stem+' güncel giriş',stem+' yeni giriş',stem+' güncel adres',stem+' yeni adres',stem+' tıkla giriş',stem+' destek',stem+' mobil giriş',stem+' telegram'];
  if(num)list.unshift(stem+num,stem+' '+num,stem+(+num+1),stem+(+num+2),stem+(+num-1));
- return list;
+ for(const tr of truncVariants(stem)){
+  list.push(tr+' giriş',tr+' güncel giriş');
+ }
+ return [...new Set(list)];
 }
 function qlinks(){
  const userKws=$('#kw').value.split(',').map(s=>s.trim()).filter(Boolean);
@@ -921,7 +934,7 @@ $('#url').oninput=qlinks;$('#kw').oninput=qlinks;qlinks();
 $('#f').onsubmit=async e=>{
  e.preventDefault();
  const url=$('#url').value.trim();
- if(!url){msg('Lütfen tanımlı orijinal sitenin adresini girin (örneğin https://maltcasino1749.com/tr).');return}
+ if(!url){msg('Lütfen tanımlı orijinal sitenin adresini girin (örneğin site.com).');return}
  msg('');$('#go').disabled=true;$('#out').hidden=true;$('#social-sec').hidden=true;$('#search-sec').hidden=true;$('#rp').hidden=true;
  $('#prog').hidden=false;$('#stage').textContent='Başlatılıyor';$('#cnt').textContent='';$('#bar i').style.width='0';
  const r=await fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url,keywords:$('#kw').value,own:$('#own').value,official_tg:$('#tg').value,official_x:$('#tw').value,fake_samples:$('#fakesamples').value,fetch_pages:$('#fp').checked,depth:$('#depth').value,manual:$('#manualurls').value})});
