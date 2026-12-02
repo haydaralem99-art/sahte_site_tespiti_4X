@@ -44,6 +44,43 @@ OK_DOM = re.compile(r"(?=.{3,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a
 KW, HITS = [], {}
 DEADLINE = 20
 
+M_LOGO_SVG = """<svg class="m-emblem" viewBox="0 0 120 96" width="54" height="44" role="img" aria-label="M Logosu">
+  <defs>
+    <linearGradient id="mLeftTop" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffe46b"/>
+      <stop offset="55%" stop-color="#ffc812"/>
+      <stop offset="100%" stop-color="#e89e00"/>
+    </linearGradient>
+    <linearGradient id="mLeftLeg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffcf24"/>
+      <stop offset="100%" stop-color="#e59800"/>
+    </linearGradient>
+    <linearGradient id="mLeftFlap" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffe97d"/>
+      <stop offset="100%" stop-color="#f2aa05"/>
+    </linearGradient>
+    <linearGradient id="mRightTop" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffe46b"/>
+      <stop offset="55%" stop-color="#ffc812"/>
+      <stop offset="100%" stop-color="#e59800"/>
+    </linearGradient>
+    <linearGradient id="mRightLeg" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffd22e"/>
+      <stop offset="100%" stop-color="#e29300"/>
+    </linearGradient>
+    <linearGradient id="mRightFlap" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffe97d"/>
+      <stop offset="100%" stop-color="#f0a604"/>
+    </linearGradient>
+  </defs>
+  <polygon points="18,6 60,48 60,64 18,43" fill="url(#mLeftTop)"/>
+  <polygon points="18,6 18,43 29,48 29,88 18,92" fill="url(#mLeftLeg)"/>
+  <polygon points="29,48 47,57 29,88" fill="url(#mLeftFlap)"/>
+  <polygon points="102,6 60,48 60,64 102,43" fill="url(#mRightTop)"/>
+  <polygon points="102,6 102,43 91,48 91,88 102,92" fill="url(#mRightLeg)"/>
+  <polygon points="91,48 73,57 91,88" fill="url(#mRightFlap)"/>
+</svg>"""
+
 
 def safe_fetch(domain, timeout=6, max_bytes=400_000):
     try:
@@ -607,7 +644,7 @@ CSV_FIELDS = [
     "title", "ips", "final_url", "age_days", "why_text", "notes",
 ]
 
-PAGE = r"""<!doctype html><html lang="tr"><head><meta charset="utf-8">
+PAGE_TEMPLATE = r"""<!doctype html><html lang="tr"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="icon" type="image/svg+xml" href="/logo.svg">
 <title>AegisWatch v2.3 — Kilitli Hedef &amp; Kuşak Geçiş İstihbaratı</title>
@@ -621,8 +658,8 @@ body{margin:0;background:radial-gradient(1000px 520px at 50% -12%,rgba(212,175,1
 main{max-width:1240px;margin:0 auto;padding:42px 28px 100px}
 .top{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:28px;padding-bottom:22px;border-bottom:1px solid var(--line);flex-wrap:wrap}
 .brand{display:flex;align-items:center;gap:18px}
-.brand-logo-wrap{display:flex;align-items:center;justify-content:center;height:66px;min-width:92px;padding:6px 12px;border-radius:14px;background:var(--panel);border:1px solid var(--line-gold);box-shadow:0 8px 24px rgba(0,0,0,.35);flex:none}
-.brand-logo-wrap img{max-height:100%;max-width:116px;width:auto;height:auto;object-fit:contain;display:block}
+.brand-logo-wrap{display:flex;align-items:center;justify-content:center;flex:none;padding:2px 4px}
+.m-emblem{width:62px;height:50px;display:block;filter:drop-shadow(0 6px 18px rgba(255,200,18,.22))}
 h1{font:700 2rem/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;margin:0;letter-spacing:-.01em}
 .sub{color:var(--mute);font-size:1rem;margin:6px 0 0;max-width:880px}
 .pill{font-size:.85rem;color:var(--gold);background:var(--gold-soft);border:1px solid var(--line-gold);padding:7px 16px;border-radius:999px;font-weight:600}
@@ -705,7 +742,7 @@ summary{cursor:pointer;font-weight:600;color:var(--gold)}
  <div class="top">
   <div class="brand">
    <div class="brand-logo-wrap">
-    <img src="/logo.svg" alt="Platform Logosu" onerror="this.onerror=null;this.src='data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%27http%3A//www.w3.org/2000/svg%27%20viewBox%3D%270%200%2064%2064%27%3E%3Cpolygon%20points%3D%2712%2C10%2022%2C16%2032%2C30%2022%2C26%27%20fill%3D%27%23ffd55a%27/%3E%3Cpolygon%20points%3D%2712%2C10%2022%2C26%2022%2C52%2012%2C54%27%20fill%3D%27%23d4af6a%27/%3E%3Cpolygon%20points%3D%2752%2C10%2042%2C16%2032%2C30%2042%2C26%27%20fill%3D%27%23ffd55a%27/%3E%3Cpolygon%20points%3D%2752%2C10%2042%2C26%2042%2C52%2052%2C54%27%20fill%3D%27%23d4af6a%27/%3E%3C/svg%3E'">
+    __M_LOGO_SVG__
    </div>
    <div>
     <h1>Kilitli Hedef &amp; Kuşak Geçiş İstihbaratı</h1>
@@ -994,6 +1031,19 @@ $('#csv').onclick=()=>location.href='/api/csv?id='+job;
 $('#jsonbtn').onclick=()=>location.href='/api/json?id='+job;
 </script></body></html>"""
 
+PAGE = PAGE_TEMPLATE.replace("__M_LOGO_SVG__", M_LOGO_SVG)
+
+FAVICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 96">'
+    '<polygon points="18,6 60,48 60,64 18,43" fill="#ffc812"/>'
+    '<polygon points="18,6 18,43 29,48 29,88 18,92" fill="#f2aa05"/>'
+    '<polygon points="29,48 47,57 29,88" fill="#ffe46b"/>'
+    '<polygon points="102,6 60,48 60,64 102,43" fill="#ffc812"/>'
+    '<polygon points="102,6 102,43 91,48 91,88 102,92" fill="#f2aa05"/>'
+    '<polygon points="91,48 73,57 91,88" fill="#ffe46b"/>'
+    "</svg>"
+)
+
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
@@ -1023,7 +1073,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path in ("/logo.svg", "/static/logo.svg"):
             if LOGO_FILE.exists():
                 return self.send(LOGO_FILE.read_bytes(), "image/svg+xml")
-            return self.send('{"error":"logo bulunamadı"}', code=404)
+            return self.send(FAVICON_SVG, "image/svg+xml")
         dom = parse_qs(u.query).get("domain", [""])[0]
         if u.path == "/api/alive" and valid_domain(dom):
             return self.send(json.dumps({"alive": bool(dw.resolve(valid_domain(dom)))}))
