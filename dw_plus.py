@@ -48,18 +48,54 @@ _TITLE_RX = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 _PASS_RX = re.compile(r'<input[^>]+type=["\']?password["\']?', re.I)
 _FORM_ACTION_RX = re.compile(r'<form[^>]+action=["\']([^"\']*)["\']', re.I)
 
-PRIORITY_PROFILES = {
+LOCKED_TARGETS = {
     "maltcasino": {
+        "official_url": "https://maltcasino1749.com/tr",
         "official_domain": "maltcasino1749.com",
-        "official_path": "/tr",
+        "known_domains": ["maltcasino1749.com"],
+        "bridge_urls": ["https://fnmn.io/maltcasinogiris0"],
         "num_hint": 1749,
-        "extra_terms": ["maltcasino tr", "maltcasino1749", "maltcasino kayıt", "maltcasino giriş", "maltcasino güncel"],
+        "extra_terms": ["maltcasino tr", "maltcasino1749", "maltcasinogiris0", "maltcasino kayıt", "maltcasino giriş"],
+    },
+    "dumanbet": {
+        "official_url": "https://dumanbet1005.com/tr/",
+        "official_domain": "dumanbet1005.com",
+        "known_domains": ["dumanbet1005.com"],
+        "bridge_urls": [],
+        "num_hint": 1005,
+        "extra_terms": ["dumanbet tr", "dumanbet1005", "dumanbet kayıt", "dumanbet giriş", "dumanbet güncel"],
     },
     "sekabet": {
-        "official_domain": "sekabet5566.com",
-        "official_path": "/",
-        "num_hint": 5566,
-        "extra_terms": ["sekabet5566", "sekabet kayıt", "sekabet giriş", "sekabet güncel", "sekabet yeni adres"],
+        "official_url": "https://sekabet5567.com/tr",
+        "official_domain": "sekabet5567.com",
+        "known_domains": ["sekabet5567.com", "sekabet5566.com"],
+        "bridge_urls": [],
+        "num_hint": 5567,
+        "extra_terms": ["sekabet tr", "sekabet5567", "sekabet kayıt", "sekabet giriş", "sekabet yeni adres"],
+    },
+    "pinbahis": {
+        "official_url": "https://pinbahis1023.com/tr/",
+        "official_domain": "pinbahis1023.com",
+        "known_domains": ["pinbahis1023.com"],
+        "bridge_urls": [],
+        "num_hint": 1023,
+        "extra_terms": ["pinbahis tr", "pinbahis1023", "pinbahis kayıt", "pinbahis giriş", "pinbahis güncel"],
+    },
+    "asyabahis": {
+        "official_url": "https://asyabahis1314.com/tr",
+        "official_domain": "asyabahis1314.com",
+        "known_domains": ["asyabahis1314.com"],
+        "bridge_urls": [],
+        "num_hint": 1314,
+        "extra_terms": ["asyabahis tr", "asyabahis1314", "asyabahis kayıt", "asyabahis giriş", "asyabahis güncel"],
+    },
+    "olabahis": {
+        "official_url": "https://olabahis800.com/",
+        "official_domain": "olabahis800.com",
+        "known_domains": ["olabahis800.com"],
+        "bridge_urls": [],
+        "num_hint": 800,
+        "extra_terms": ["olabahis800", "olabahis kayıt", "olabahis giriş", "olabahis güncel", "olabahis yeni adres"],
     },
 }
 
@@ -91,7 +127,19 @@ def split_brand_and_num(brand_or_domain):
 
 def get_priority_profile(domain_or_brand):
     stem, _ = split_brand_and_num(domain_or_brand)
-    return PRIORITY_PROFILES.get(stem, {})
+    return LOCKED_TARGETS.get(stem, {})
+
+
+def locked_allowed_brands():
+    return set(LOCKED_TARGETS.keys())
+
+
+def is_in_locked_scope(domain_or_brand, target_brand=""):
+    stem, _ = split_brand_and_num(domain_or_brand)
+    if target_brand:
+        t_stem, _ = split_brand_and_num(target_brand)
+        return stem == t_stem
+    return stem in LOCKED_TARGETS
 
 
 def auto_keywords_from_target(domain_or_url, brand="", depth=2):
@@ -101,7 +149,7 @@ def auto_keywords_from_target(domain_or_url, brand="", depth=2):
         b_raw, _ = dw.split_domain(h)
         b_raw = b_raw.split(".")[-1]
     stem, num = split_brand_and_num(b_raw or h)
-    prof = PRIORITY_PROFILES.get(stem, {})
+    prof = LOCKED_TARGETS.get(stem, {})
     if not num and prof.get("num_hint"):
         num = str(prof["num_hint"])
 
@@ -124,8 +172,9 @@ def auto_keywords_from_target(domain_or_url, brand="", depth=2):
             out.append(f"{r}{num}")
             try:
                 nv = int(num)
-                span = 4 if prof else 2
-                for d in range(-span, span + 1):
+                back_span = 6 if prof else 3
+                fwd_span = 20 if prof else 8
+                for d in range(-back_span, fwd_span + 1):
                     if d != 0 and nv + d > 0:
                         out.append(f"{r} {nv + d}")
                         out.append(f"{r}{nv + d}")
@@ -135,7 +184,7 @@ def auto_keywords_from_target(domain_or_url, brand="", depth=2):
             out.append(f"{r} {s}")
             if num and s in ("giriş", "güncel giriş", "yeni adres", "kayıt"):
                 out.append(f"{r}{num} {s}")
-    cap = {1: 24, 2: 50, 3: 90}[max(1, min(3, int(depth)))]
+    cap = {1: 28, 2: 60, 3: 110}[max(1, min(3, int(depth)))]
     return list(dict.fromkeys(k.strip() for k in out if k.strip()))[:cap]
 
 
@@ -276,7 +325,7 @@ def learned_candidates(samples, brand="", own_domains=(), depth=2):
                 s_part, num_s = m_num.group(1), m_num.group(2)
                 try:
                     n_val = int(num_s)
-                    for delta in (-4, -3, -2, -1, 1, 2, 3, 4):
+                    for delta in (-5, -4, -3, -2, -1, 1, 2, 3, 4, 5, 10):
                         if n_val + delta > 0:
                             add_dom(f"{s_part}{n_val + delta}.com")
                 except ValueError:
@@ -508,7 +557,7 @@ def verify_hit(hit, own, brand=None, saved_domains=None, orig_feat=None):
     ]
     hit["final_domain"] = j["final"] or host_of(hit["url"])
     hit["final_url"] = ch[-1]["url"] if ch else hit["url"]
-    stem, num = split_brand_and_num(brand)
+    stem, _ = split_brand_and_num(brand)
     b = (stem or brand or "").lower()
     target_dom = hit["final_domain"] or j["start"]
     saved_set = {str(d).lower().removeprefix("www.") for d in (saved_domains or ()) if d}
@@ -1058,7 +1107,7 @@ def safe_browsing(urls):
     bad = set()
     for i in range(0, len(urls), 400):
         body = {
-            "client": {"clientId": "aegiswatch", "clientVersion": "2.2"},
+            "client": {"clientId": "aegiswatch", "clientVersion": "2.3"},
             "threatInfo": {
                 "threatTypes": ["MALWARE", "SOCIAL_ENGINEERING", "UNWANTED_SOFTWARE", "POTENTIALLY_HARMFUL_APPLICATION"],
                 "platformTypes": ["ANY_PLATFORM"],
@@ -1151,7 +1200,7 @@ def keyword_candidates(domain, keywords, depth=2):
     brand_full, _ = dw.split_domain(domain)
     brand_full = brand_full.split(".")[-1]
     stem, num = split_brand_and_num(brand_full)
-    prof = PRIORITY_PROFILES.get(stem, {})
+    prof = LOCKED_TARGETS.get(stem, {})
     if not num and prof.get("num_hint"):
         num = str(prof["num_hint"])
     roots = list(dict.fromkeys([x for x in (stem, brand_full) if x]))
@@ -1176,8 +1225,9 @@ def keyword_candidates(domain, keywords, depth=2):
     if num and stem:
         try:
             nv = int(num)
-            span = 15 if (prof or depth >= 2) else 6
-            for delta in range(-span, span + 1):
+            back_span = 6 if prof else 4
+            fwd_span = 22 if prof else 12
+            for delta in range(-back_span, fwd_span + 1):
                 if nv + delta > 0:
                     add(f"{stem}{nv + delta}", short, "num-band-clone")
                     add(f"{stem}-{nv + delta}", short, "num-band-clone")
