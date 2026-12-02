@@ -142,6 +142,21 @@ def is_in_locked_scope(domain_or_brand, target_brand=""):
     return stem in LOCKED_TARGETS
 
 
+def truncated_root_variants(stem):
+    s = re.sub(r"[^a-z0-9]", "", (stem or "").lower())
+    if len(s) < 5:
+        return []
+    out = []
+    # Son harfi eksiltilmiş kök (ör. sekabet -> sekabe)
+    out.append(s[:-1])
+    # Ortadan tek harf eksiltilmiş kökler (ör. sekabet -> sekbet veya sekaet)
+    for idx in range(2, len(s) - 1):
+        cand = s[:idx] + s[idx + 1:]
+        if len(cand) >= 4:
+            out.append(cand)
+    return list(dict.fromkeys(x for x in out if x and x != s))[:6]
+
+
 def auto_keywords_from_target(domain_or_url, brand="", depth=2):
     h = host_of(domain_or_url) if domain_or_url else ""
     b_raw = (brand or "").strip().lower()
@@ -184,7 +199,17 @@ def auto_keywords_from_target(domain_or_url, brand="", depth=2):
             out.append(f"{r} {s}")
             if num and s in ("giriş", "güncel giriş", "yeni adres", "kayıt"):
                 out.append(f"{r}{num} {s}")
-    cap = {1: 28, 2: 60, 3: 110}[max(1, min(3, int(depth)))]
+
+    # Eksik/bozuk köklü arama sorguları (ör. "sekabe giriş", "sekbet giriş")
+    if stem:
+        for tr_root in truncated_root_variants(stem):
+            out.append(f"{tr_root} giriş")
+            out.append(f"{tr_root} güncel giriş")
+            out.append(f"{tr_root} yeni adres")
+            if depth >= 2:
+                out.append(f"{tr_root} giriş {stem}")
+
+    cap = {1: 36, 2: 76, 3: 130}[max(1, min(3, int(depth)))]
     return list(dict.fromkeys(k.strip() for k in out if k.strip()))[:cap]
 
 
@@ -954,6 +979,9 @@ def build_targeted_queries(keywords, brand="", domain="", depth=2, extra_queries
         if num:
             base_terms.append(f"{brand_clean}{num}")
             base_terms.append(f"{brand_clean} {num}")
+        for tr_root in truncated_root_variants(brand_clean)[:4]:
+            base_terms.append(f"{tr_root} giriş")
+            base_terms.append(f"{tr_root} güncel giriş")
     if dom_clean:
         base_terms.append(dom_clean)
         base_terms.append(f'"{dom_clean}"')
@@ -966,7 +994,7 @@ def build_targeted_queries(keywords, brand="", domain="", depth=2, extra_queries
             base_terms.append(f"{brand_clean} {k}")
 
     tpl = TEMPLATES[:6] if depth == 1 else TEMPLATES if depth == 2 else TEMPLATES + EXTRA_TEMPLATES
-    cap = {1: 55, 2: 140, 3: 260}[depth]
+    cap = {1: 65, 2: 165, 3: 300}[depth]
     queries = []
     for term in dict.fromkeys(base_terms):
         for t in tpl:
@@ -1244,6 +1272,14 @@ def keyword_candidates(domain, keywords, depth=2):
         for n_s in ("1", "2", "3", "4", "5", "2026", "giris", "kayit", "guncel", "tr", "vip"):
             add(f"{r}{n_s}", short, "brand-variant")
             add(f"{r}-{n_s}", short, "brand-variant")
+
+    if stem:
+        for tr_root in truncated_root_variants(stem):
+            add(tr_root, short, "typo-brand")
+            add(f"{tr_root}giris", short, "typo-keyword")
+            add(f"{tr_root}-giris", short, "typo-keyword")
+            if num:
+                add(f"{tr_root}{num}", short, "typo-brand")
 
     if depth >= 2 and stem:
         typos = [
