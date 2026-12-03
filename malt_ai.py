@@ -36,6 +36,28 @@ DEFAULT_CFG = dict(preset="ollama", provider="openai", base_url="http://127.0.0.
 class LLMError(Exception): pass
 class Cancelled(Exception): pass
 
+try:
+    from aegis_ai.app_integration import AegisPlatformService as _MaltAegisService
+except Exception:
+    _MaltAegisService = None
+
+_MALT_AEGIS_LOCK = threading.Lock()
+_MALT_AEGIS_SRV = None
+
+
+def get_malt_aegis():
+    global _MALT_AEGIS_SRV
+    if _MaltAegisService is None:
+        return None
+    with _MALT_AEGIS_LOCK:
+        if _MALT_AEGIS_SRV is None:
+            try:
+                _MALT_AEGIS_SRV = _MaltAegisService()
+            except Exception:
+                _MALT_AEGIS_SRV = None
+    return _MALT_AEGIS_SRV
+
+
 
 # ------------------------------------------------------------------ yapılandırma ve depolama
 def cfg():
@@ -563,6 +585,16 @@ def handle_send(data, raw_emit):
         chat["messages"].append(dict(role="user", content=txt or "(ek dosya)", files=files, ts=time.time()))
     if not chat["messages"] or chat["messages"][-1]["role"] != "user": return
     save_chat(chat)
+    aegis_srv = get_malt_aegis()
+    if aegis_srv is not None:
+        try:
+            aegis_srv.memory.add_session_turn(
+                session_id=f"malt_{chat['id']}",
+                role="user",
+                content=chat["messages"][-1]["content"],
+            )
+        except Exception:
+            pass
     acc = dict(text="", thinking="", steps=[], sources=[])
     def emit(ev):
         t = ev["t"]
@@ -584,6 +616,15 @@ def handle_send(data, raw_emit):
         if acc["text"] or err:
             chat["messages"].append(dict(role="assistant", content=acc["text"] or f"⚠ {err}", thinking=acc["thinking"], steps=acc["steps"], sources=acc["sources"], mode=mode, ts=time.time()))
             save_chat(chat)
+            if aegis_srv is not None and acc.get("text"):
+                try:
+                    aegis_srv.memory.add_session_turn(
+                        session_id=f"malt_{chat['id']}",
+                        role="assistant",
+                        content=acc["text"],
+                    )
+                except Exception:
+                    pass
     if err == "durduruldu": return
     if chat.get("title") in ("Yeni sohbet", None) and acc["text"]:
         try:
