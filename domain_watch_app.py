@@ -32,6 +32,28 @@ try:
 except Exception:
     ma = None
 
+try:
+    from aegis_ai.app_integration import AegisPlatformService as _AegisPlatformService
+except Exception:
+    _AegisPlatformService = None
+
+AEGIS_LOCK = threading.Lock()
+AEGIS_PLATFORM = None
+
+
+def get_aegis_platform():
+    global AEGIS_PLATFORM
+    if _AegisPlatformService is None:
+        return None
+    with AEGIS_LOCK:
+        if AEGIS_PLATFORM is None:
+            try:
+                AEGIS_PLATFORM = _AegisPlatformService()
+            except Exception:
+                AEGIS_PLATFORM = None
+    return AEGIS_PLATFORM
+
+
 
 def _reports_dir():
     for base in (Path(__file__).resolve().parent, Path.home()):
@@ -229,7 +251,8 @@ def ask_malt_platform(question, job=None, focus_domain="", sample_count=0, deep=
                 if u:
                     try:
                         _, p_title, p_text = ma.read_page(u, max_chars=2200)
-                        extra_evidence.append(f"- Kaynak: {p_title or item.get('title') or u} ({u}) -> {re.sub(r'\\s+', ' ', p_text)[:420]}")
+                        _ptxt = re.sub(r"\s+", " ", p_text)[:420]
+                        extra_evidence.append(f"- Kaynak: {p_title or item.get('title') or u} ({u}) -> {_ptxt}")
                     except Exception:
                         extra_evidence.append(f"- Arama sonucu: {item.get('title') or u} ({u}) -> {item.get('snippet', '')[:220]}")
         except Exception:
@@ -288,11 +311,30 @@ def ask_malt_platform(question, job=None, focus_domain="", sample_count=0, deep=
     )
 
     last_err = ""
+    aegis = get_aegis_platform()
+    if aegis is not None:
+        try:
+            aegis_res = aegis.chat_with_malt(
+                message=q,
+                session_id=f"web_{orig_domain or focus_domain or 'global'}",
+                context_notes=[json.dumps(ctx_payload, ensure_ascii=False)[:4000]] + extra_evidence[:4],
+                system_prompt=MALT_PERSONA_SYSTEM,
+            )
+            if aegis_res.get("ok") and aegis_res.get("reply"):
+                clean_reply = re.sub(r"\s+", " ", aegis_res["reply"])[:220]
+                record_malt_memory(notes=[f"[{datetime.now().strftime('%Y-%m-%d')}] Soru: {q[:140]} -> {clean_reply}"])
+                mode_tag = "Derin Araştırma" if deep else "Araştırma Ortağı"
+                return {"answer": aegis_res["reply"], "provider": f"Malt AI ({mode_tag} · Aegis AI)"}
+            if aegis_res.get("error"):
+                last_err = aegis_res["error"]
+        except Exception as e:
+            last_err = str(e)
     if ma is not None and m_cfg.get("api_key") and m_cfg.get("base_url") and m_cfg.get("model"):
         try:
             ans = ma.complete(m_cfg, [{"role": "user", "content": prompt_txt}], MALT_PERSONA_SYSTEM, max_tokens=1400)
             if ans:
-                record_malt_memory(notes=[f"[{datetime.now().strftime('%Y-%m-%d')}] Soru: {q[:140]} -> {re.sub(r'\\s+', ' ', ans)[:220]}"])
+                _atxt = re.sub(r"\s+", " ", ans)[:220]
+                record_malt_memory(notes=[f"[{datetime.now().strftime('%Y-%m-%d')}] Soru: {q[:140]} -> {_atxt}"])
                 mode_tag = "Derin Araştırma" if deep else "Araştırma Ortağı"
                 return {"answer": ans, "provider": f"Malt AI ({mode_tag} · {m_cfg.get('model')})"}
         except Exception as e:
