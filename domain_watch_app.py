@@ -22,6 +22,16 @@ import dw_plus as dp
 import llm_helper as ai
 import social_watch as sw
 
+try:
+    import aegis_core as ac
+except Exception:
+    ac = None
+
+try:
+    import malt_ai as ma
+except Exception:
+    ma = None
+
 
 def _reports_dir():
     for base in (Path(__file__).resolve().parent, Path.home()):
@@ -44,6 +54,169 @@ OK_DOM = re.compile(r"(?=.{3,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a
 
 KW, HITS = [], {}
 DEADLINE = 20
+
+CORE_LOCK = threading.Lock()
+CORE_INSTANCE = None
+
+
+def get_core():
+    global CORE_INSTANCE
+    if ac is None:
+        return None
+    with CORE_LOCK:
+        if CORE_INSTANCE is None:
+            try:
+                CORE_INSTANCE = ac.Core(str(REPORTS / "aegis_core_data"))
+            except Exception:
+                CORE_INSTANCE = None
+    return CORE_INSTANCE
+
+
+def _malt_runtime_cfg():
+    base_cfg = {
+        "preset": "ozel",
+        "provider": "openai",
+        "base_url": os.environ.get("MALT_BASE_URL", "").strip(),
+        "api_key": os.environ.get("MALT_API_KEY", "").strip(),
+        "model": os.environ.get("MALT_MODEL", "").strip(),
+        "brave_key": os.environ.get("BRAVE_API_KEY", "").strip(),
+        "serper_key": os.environ.get("SERPER_API_KEY", "").strip(),
+        "searxng_url": os.environ.get("SEARXNG_URL", "").strip(),
+        "scan_api": "",
+        "persona": "",
+    }
+    if ma is not None:
+        try:
+            loaded = ma.cfg()
+            if isinstance(loaded, dict):
+                base_cfg.update({k: v for k, v in loaded.items() if v})
+        except Exception:
+            pass
+
+    # MALT_API_KEY yoksa mevcut Mistral / Gemini / Groq / OpenAI anahtarlarından otomatik doldur
+    if not base_cfg.get("api_key"):
+        if os.environ.get("MISTRAL_API_KEY", "").strip():
+            base_cfg["provider"] = "openai"
+            base_cfg["base_url"] = base_cfg.get("base_url") or "https://api.mistral.ai/v1"
+            base_cfg["api_key"] = os.environ["MISTRAL_API_KEY"].strip()
+            base_cfg["model"] = base_cfg.get("model") or os.environ.get("MISTRAL_MODEL", "mistral-small-latest").strip()
+        elif os.environ.get("GEMINI_API_KEY", "").strip():
+            base_cfg["provider"] = "openai"
+            base_cfg["base_url"] = base_cfg.get("base_url") or "https://generativelanguage.googleapis.com/v1beta/openai"
+            base_cfg["api_key"] = os.environ["GEMINI_API_KEY"].strip()
+            base_cfg["model"] = base_cfg.get("model") or os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+        elif os.environ.get("GROQ_API_KEY", "").strip():
+            base_cfg["provider"] = "openai"
+            base_cfg["base_url"] = base_cfg.get("base_url") or "https://api.groq.com/openai/v1"
+            base_cfg["api_key"] = os.environ["GROQ_API_KEY"].strip()
+            base_cfg["model"] = base_cfg.get("model") or "llama-3.3-70b-versatile"
+        elif os.environ.get("OPENAI_API_KEY", "").strip():
+            base_cfg["provider"] = "openai"
+            base_cfg["base_url"] = base_cfg.get("base_url") or "https://api.openai.com/v1"
+            base_cfg["api_key"] = os.environ["OPENAI_API_KEY"].strip()
+            base_cfg["model"] = base_cfg.get("model") or "gpt-4o-mini"
+
+    return base_cfg
+
+
+def ask_malt_platform(question, job=None, focus_domain="", sample_count=0, deep=False):
+    q = re.sub(r"\s+", " ", str(question or "").strip())
+    if not q:
+        return {"answer": "Sorunuzu yazın; tarama sonuçları, Aegis Core kanıtları ve yönlendirme zincirlerine göre yanıtlayayım.", "provider": "Malt AI"}
+
+    orig_domain = ((job or {}).get("original") or {}).get("domain", "")
+    core = get_core()
+    core_report = ""
+    if core is not None and focus_domain:
+        try:
+            core_report = core.report(focus_domain if "://" in focus_domain else "http://" + focus_domain)
+        except Exception:
+            core_report = ""
+
+    # Derin araştırma modu aktifse malt_ai.deep_research veya web_search/read_page ile genişlet
+    m_cfg = _malt_runtime_cfg()
+    extra_evidence = []
+    if deep and ma is not None:
+        try:
+            q_terms = [orig_domain, focus_domain, q]
+            search_q = " ".join(x for x in [orig_domain or focus_domain, "giriş", "adres"] if x).strip() or q
+            w_res = ma.web_search(search_q, m_cfg, n=6)
+            for item in w_res[:4]:
+                u = item.get("url", "")
+                if u:
+                    try:
+                        _, p_title, p_text = ma.read_page(u, max_chars=2000)
+                        extra_evidence.append(f"- Kaynak: {p_title or item.get('title') or u} ({u}) -> {p_text[:450]}")
+                    except Exception:
+                        extra_evidence.append(f"- Arama sonucu: {item.get('title') or u} ({u}) -> {item.get('snippet', '')[:220]}")
+        except Exception:
+            pass
+
+    if ma is not None and m_cfg.get("api_key") and m_cfg.get("base_url") and m_cfg.get("model"):
+        try:
+            stats = (job or {}).get("stats") or {}
+            results = [r for r in ((job or {}).get("results") or []) if not r.get("redirects_to_original")]
+            hits = (job or {}).get("search_hits") or []
+            socials = (job or {}).get("social_accounts") or []
+            ctx_payload = {
+                "hedef_domain": orig_domain or "henüz tarama yapılmadı",
+                "odak_domain": focus_domain or None,
+                "istatistik": stats,
+                "kayitli_sahte_ornek_sayisi": sample_count,
+                "en_riskli_domainler": [
+                    {
+                        "domain": r.get("domain"),
+                        "skor": r.get("score"),
+                        "teknik": r.get("technique"),
+                        "benzerlik": r.get("similarity"),
+                        "final_url": r.get("final_url"),
+                        "kanit": (r.get("why") or [])[:4],
+                    }
+                    for r in sorted(results, key=lambda x: -x.get("score", 0))[:10]
+                ],
+                "tehlikeli_arama_yonlendirmeler": [
+                    {
+                        "domain": h.get("final_domain") or h.get("domain"),
+                        "etiket": h.get("label"),
+                        "risk": h.get("risk"),
+                        "ilk_url": h.get("url"),
+                        "son_url": h.get("final_url"),
+                        "adim": h.get("hops", 0),
+                        "gerekce": h.get("reason"),
+                    }
+                    for h in hits if h.get("status") in ("danger", "warning")
+                ][:10],
+                "sahte_sosyal_hesaplar": [
+                    {"platform": s.get("platform"), "handle": s.get("handle"), "risk": s.get("risk"), "url": s.get("url")}
+                    for s in socials if s.get("status") == "danger"
+                ][:6],
+            }
+            sys_txt = (
+                "Sen Malt AI'sin: AegisWatch ve Aegis Core ile entegre siber güvenlik, sahte kopya, "
+                "yönlendirme zinciri ve tehdit istihbaratı asistanısın. Yanıtlarını net, Türkçe, "
+                "maddeli ve yalnızca verilen tarama/kanıt verilerine dayanarak üret."
+            )
+            prompt_txt = (
+                f"Soru: {q}\n\n"
+                f"Tarama Bağlamı:\n{json.dumps(ctx_payload, ensure_ascii=False)}\n"
+                + (f"\nAegis Core Kanıt Raporu:\n{core_report[:2500]}\n" if core_report else "")
+                + (f"\nDerin Web Kanıtları:\n" + "\n".join(extra_evidence) + "\n" if extra_evidence else "")
+            )
+            ans = ma.complete(m_cfg, [{"role": "user", "content": prompt_txt}], sys_txt, max_tokens=1100)
+            if ans:
+                mode_tag = "Derin" if deep else "Asistan"
+                return {"answer": ans, "provider": f"Malt AI ({mode_tag} · {m_cfg.get('model')})"}
+        except Exception:
+            pass
+
+    # llm_helper (Mistral / Gemini / Groq / OpenAI) üzerinden yedek çağrı
+    res = ai.malt_ai_chat(q, job=job, focus_domain=focus_domain, sample_count=sample_count)
+    if core_report:
+        res["answer"] = res["answer"] + "\n\n[Aegis Core Kanıt Özeti]\n" + "\n".join(core_report.splitlines()[:10])
+    if extra_evidence:
+        res["answer"] = res["answer"] + "\n\n[Derin Web Bulguları]\n" + "\n".join(extra_evidence)
+    return res
+
 
 M_LOGO_SVG = """<svg class="m-emblem" viewBox="0 0 120 96" width="54" height="44" role="img" aria-label="M Logosu">
   <defs>
@@ -455,7 +628,7 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
         extra_q = dp.learned_queries(samples_all, brand=stem, depth=depth)
         ai_provider_used = ""
         if ai.active_ai_providers():
-            job.update(stage="Yapay zeka ile niş arama sorguları üretiliyor")
+            job.update(stage="Malt AI ile niş arama sorguları üretiliyor")
             ai_qs, ai_provider_used = ai.generate_niche_queries(
                 brand=stem,
                 domain=domain,
@@ -627,8 +800,36 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
             list(ex.map(safe_enrich, live))
         dp.apply_cluster_signals(live, clusters)
         dp.apply_safe_browsing(search_hits, live)
+
+        # Aegis Core ile en riskli tehditleri derin yönlendirme/kanıt kaydına geçir
+        core = get_core()
+        if core is not None:
+            job.update(stage="Aegis Core ile yönlendirme zinciri ve kanıt kaydı oluşturuluyor")
+            core_targets = []
+            for h in search_hits:
+                if h.get("status") in ("danger", "warning") and (h.get("url") or h.get("final_url")):
+                    u = h.get("url") or h.get("final_url")
+                    if u not in core_targets:
+                        core_targets.append(u)
+            for r in sorted(live, key=lambda x: -x.get("score", 0)):
+                if r.get("score", 0) >= 60 and not r.get("redirects_to_original") and r.get("domain"):
+                    u = "http://" + r["domain"]
+                    if u not in core_targets:
+                        core_targets.append(u)
+            for cu in core_targets[:6]:
+                try:
+                    c_res = core.investigate(cu, brand=stem, officials=sorted(own), use_browser=False, cloak_test=False)
+                    if c_res and c_res.get("evidence"):
+                        ev_txt = "; ".join(e.get("text", "") for e in c_res["evidence"] if e.get("text"))
+                        for r in live:
+                            if r.get("domain") and r["domain"] in cu:
+                                r.setdefault("why", []).append(f"Aegis Core: {ev_txt}")
+                                r["why_text"] = "; ".join(r["why"])
+                except Exception:
+                    pass
+
         if ai.active_ai_providers():
-            job.update(stage="Yapay zeka ile bulgular ve sahte kopya/yönlendirme kanıtları değerlendiriliyor")
+            job.update(stage="Malt AI ile bulgular ve sahte kopya/yönlendirme kanıtları değerlendiriliyor")
             rev_prov = ai.review_threats_with_ai(stem, domain, search_hits, live)
             if rev_prov:
                 ai_provider_used = rev_prov
@@ -638,7 +839,16 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
         seen_path.write_text(json.dumps(sorted(seen | {r["domain"] for r in live})))
 
         google_enabled = bool(os.environ.get("GOOGLE_API_KEY") and os.environ.get("GOOGLE_CX"))
-        ai_label = ai_provider_used or (", ".join(ai.active_ai_providers()) if ai.active_ai_providers() else "Kapalı")
+        active_mods = []
+        if ai_provider_used:
+            active_mods.append(ai_provider_used)
+        elif ai.active_ai_providers():
+            active_mods.extend(ai.active_ai_providers())
+        if ma is not None:
+            active_mods.append("Malt AI")
+        if core is not None:
+            active_mods.append("Aegis Core")
+        ai_label = " + ".join(dict.fromkeys(active_mods)) if active_mods else "Kapalı"
         job.update(
             status="done",
             stage="Tamamlandı",
@@ -648,7 +858,7 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
             official_social={"telegram": social_res["official_tg"], "twitter": social_res["official_x"]},
             google_api_active=google_enabled,
             ai_active=ai_label,
-            search_engine=dp.source_summary(search_hits) + f" | YZ: {ai_label}",
+            search_engine=dp.source_summary(search_hits) + f" | {ai_label}",
             stats=stats,
             original={"domain": domain, "title": orig_feat["title"] if orig_feat else ""},
         )
@@ -667,7 +877,7 @@ CSV_FIELDS = [
 PAGE_TEMPLATE = r"""<!doctype html><html lang="tr"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="icon" type="image/svg+xml" href="/logo.svg">
-<title>AegisWatch v2.3 — Kilitli Hedef &amp; Kuşak Geçiş İstihbaratı</title>
+<title>AegisWatch &amp; Malt AI — Kilitli Hedef &amp; Kuşak Geçiş İstihbaratı</title>
 <style>
 :root{--bg:#080b0f;--panel:#0e131b;--panel-2:#151c28;--line:rgba(226,232,240,.11);--line-gold:rgba(212,175,106,.34);
 --ink:#f2f5fa;--mute:#9aa7ba;--gold:#d4af6a;--gold-soft:rgba(212,175,106,.13);--red:#ef6a57;--red-bg:rgba(239,106,87,.16);
@@ -676,13 +886,16 @@ PAGE_TEMPLATE = r"""<!doctype html><html lang="tr"><head><meta charset="utf-8">
 html{font-size:17px}
 body{margin:0;background:radial-gradient(1000px 520px at 50% -12%,rgba(212,175,106,.11),transparent 62%),var(--bg);color:var(--ink);font:1rem/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;-webkit-font-smoothing:antialiased}
 main{max-width:1240px;margin:0 auto;padding:42px 28px 100px}
-.top{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:28px;padding-bottom:22px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.top{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:22px;padding-bottom:20px;border-bottom:1px solid var(--line);flex-wrap:wrap}
 .brand{display:flex;align-items:center;gap:18px}
 .brand-logo-wrap{display:flex;align-items:center;justify-content:center;flex:none;padding:2px 4px}
 .m-emblem{width:62px;height:50px;display:block;filter:drop-shadow(0 6px 18px rgba(255,200,18,.22))}
 h1{font:700 2rem/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;margin:0;letter-spacing:-.01em}
 .sub{color:var(--mute);font-size:1rem;margin:6px 0 0;max-width:880px}
 .pill{font-size:.85rem;color:var(--gold);background:var(--gold-soft);border:1px solid var(--line-gold);padding:7px 16px;border-radius:999px;font-weight:600}
+.navtabs{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:22px}
+.navtab{background:var(--panel);color:var(--mute);border:1px solid var(--line);border-radius:11px;padding:10px 18px;font-size:.95rem;font-weight:600}
+.navtab.active{background:var(--gold);color:#0b0e13;border-color:var(--gold)}
 form{background:linear-gradient(180deg,var(--panel),#0b1017);border:1px solid var(--line);border-radius:18px;padding:30px;display:grid;gap:22px;box-shadow:0 20px 60px rgba(0,0,0,.35)}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:22px}
 @media(max-width:820px){.grid2{grid-template-columns:1fr}main{padding:26px 16px 80px}h1{font-size:1.5rem}}
@@ -751,6 +964,16 @@ tbody tr:hover{background:rgba(255,255,255,.025)}
 .tag.danger{background:var(--red-bg);color:var(--red)}.tag.warning{background:var(--amber-bg);color:var(--amber)}.tag.safe{background:var(--green-bg);color:var(--green)}
 .t{color:var(--mute);font-size:.9rem}
 #rp{margin-top:28px;background:var(--panel);border:1px solid var(--line-gold);border-radius:16px;padding:26px}
+.malt-ai{margin-top:24px;background:linear-gradient(180deg,var(--panel),#0a0f16);border:1px solid var(--line-gold);border-radius:18px;padding:26px;box-shadow:0 18px 50px rgba(0,0,0,.32)}
+.malt-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+.malt-title{display:flex;align-items:center;gap:12px}
+.malt-title h2{margin:0;font-size:1.35rem}
+.malt-chips{display:flex;gap:9px;flex-wrap:wrap;margin-bottom:14px}
+.malt-chip{background:var(--panel-2);color:var(--ink);border:1px solid var(--line);border-radius:999px;padding:7px 14px;font-size:.84rem;font-weight:500}
+.malt-chip:hover{border-color:var(--line-gold);color:var(--gold)}
+.malt-row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+.malt-row input{flex:1;min-width:260px}
+.malt-ans{margin-top:16px;background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:18px 20px;white-space:pre-wrap;font-size:.97rem;line-height:1.65;color:#e7edf7}
 textarea{width:100%;font:.95rem/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;padding:14px;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
 a{color:var(--gold);text-decoration:none}a:hover{text-decoration:underline}
 details{background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:14px 18px}
@@ -766,158 +989,197 @@ summary{cursor:pointer;font-weight:600;color:var(--gold)}
    </div>
    <div>
     <h1>Kilitli Hedef &amp; Kuşak Geçiş İstihbaratı</h1>
-    <p class="sub">Yalnızca tanımlı hedefler (maltcasino, dumanbet, sekabet, pinbahis, asyabahis, olabahis) için geniş sayısal kuşak, yönlendirme, sahte kopya ve bahsetme analizi yürütülür.</p>
+    <p class="sub">Yalnızca tanımlı hedefler (maltcasino, dumanbet, sekabet, pinbahis, asyabahis, olabahis) için geniş sayısal kuşak, yönlendirme, sahte kopya, bahsetme, Aegis Core ve Malt AI istihbaratı yürütülür.</p>
    </div>
   </div>
-  <span class="pill">AegisWatch · v2.3-locked</span>
+  <span class="pill">AegisWatch · Malt AI &amp; Core</span>
  </div>
 
- <form id="f">
-  <div class="grid2">
-   <div>
-    <label for="url">Orijinal sitenin güncel adresi</label>
-    <input id="url" type="text" placeholder="site.com" autocomplete="off">
-    <div class="hint">Tanımlı platform adreslerinden birini girin; kuşak ve kök otomatik kilitlenir.</div>
-   </div>
-   <div>
-    <label for="own">Güncel / güvenilir domainler</label>
-    <input id="own" type="text" placeholder="site1.com, site2.com" autocomplete="off">
-    <div class="hint">Virgülle ayırın; size ait adresler riskten düşülür.</div>
-   </div>
-  </div>
+ <div class="navtabs" role="tablist">
+  <button type="button" class="navtab active" id="tab-scan">Tarama &amp; İstihbarat</button>
+  <button type="button" class="navtab" id="tab-malt">Malt AI Asistanı</button>
+ </div>
 
-  <div class="grid2">
-   <div>
-    <label for="tg">Orijinal Telegram adresi / kullanıcı adı</label>
-    <input id="tg" type="text" placeholder="https://t.me/orijinalkanal veya @orijinalkanal" autocomplete="off">
-    <div class="hint">Resmi Telegram kanal/hesaplarınızı girin; diğer benzer Telegram hesapları sahte olarak işaretlenir.</div>
-   </div>
-   <div>
-    <label for="tw">Orijinal X (Twitter) hesabı</label>
-    <input id="tw" type="text" placeholder="https://x.com/orijinalhesap veya @orijinalhesap" autocomplete="off">
-    <div class="hint">Resmi X (Twitter) hesaplarınızı girin; diğer taklit hesaplar sahte olarak saptanır.</div>
-   </div>
-  </div>
-
-  <div>
-   <label for="kw">Ekstra anahtar kelimeler (isteğe bağlı — boş bırakabilirsiniz)</label>
-   <input id="kw" type="text" placeholder="Boş bırakırsanız sistem otomatik üretir (giriş, kayıt, güncel adres, yeni adres...)" autocomplete="off">
-   <div id="autoprev" class="autoprev" hidden></div>
-   <div class="hint">Orijinal adresi yazdığınızda sistem giriş, kayıt, güncel giriş, yeni adres, destek ve geniş sayı kuşağını otomatik ekler.</div>
-  </div>
-
-  <div>
-   <label for="fakesamples">Sahte site / sahte yönlendirme örnekleri (kalıcı kaydedilir)</label>
-   <textarea id="fakesamples" rows="4" placeholder="Daha önce saptadığınız sahte siteleri veya sahte yönlendirme yapan linkleri buraya yapıştırın (her satıra bir link)&#10;https://sahte-site1.com/giris&#10;https://yonlendirme-ornegi.com/tıkla"></textarea>
-   <div class="hint">Bu alana yapıştırdığınız örnekler kalıcı hafızaya kaydedilir; sonraki taramalarda bunlara benzer yeni adresler ve yönlendirmeler otomatik aranır.</div>
-  </div>
-
-  <div class="grid2">
+ <div id="view-scan">
+  <form id="f">
+   <div class="grid2">
     <div>
-     <label for="depth">Tarama derinliği</label>
-     <select id="depth" style="width:100%;min-height:54px"><option value="1">Hızlı: az aday, kısa süre</option><option value="2" selected>Standart: dengeli</option><option value="3">Derin: en çok sorgu &amp; sahte kopya/yönlendirme adayı</option></select>
-     <div class="hint">Derin taramada çok daha fazla arama sorgusu, sayısal kuşak, yönlendirme zinciri ve sahte kopya varyasyonu üretilir.</div>
-    </div><div></div>
+     <label for="url">Orijinal sitenin güncel adresi</label>
+     <input id="url" type="text" placeholder="site.com" autocomplete="off">
+     <div class="hint">Tanımlı platform adreslerinden birini girin; kuşak ve kök otomatik kilitlenir.</div>
+    </div>
+    <div>
+     <label for="own">Güncel / güvenilir domainler</label>
+     <input id="own" type="text" placeholder="site1.com, site2.com" autocomplete="off">
+     <div class="hint">Virgülle ayırın; size ait adresler riskten düşülür.</div>
+    </div>
    </div>
 
-   <details id="manual">
-    <summary>Tarayıcıdan bulduğum linkleri / hesapları yapıştır ve kontrol et (isteğe bağlı)</summary>
-    <div class="hint" style="margin:10px 0">Aşağıdaki arama motoru bağlantıları sorgunu tarayıcıda açar. Bulduğun sahte siteleri, yönlendirmeleri veya Telegram/X linklerini aşağıya yapıştır.</div>
-    <div id="qlinks"></div>
-    <textarea id="manualurls" rows="5" placeholder="Her satıra bir link veya domain&#10;https://sahte-site.com/giris&#10;https://t.me/sahtekanal&#10;https://x.com/sahtehesap"></textarea>
-   </details>
+   <div class="grid2">
+    <div>
+     <label for="tg">Orijinal Telegram adresi / kullanıcı adı</label>
+     <input id="tg" type="text" placeholder="https://t.me/orijinalkanal veya @orijinalkanal" autocomplete="off">
+     <div class="hint">Resmi Telegram kanal/hesaplarınızı girin; diğer benzer Telegram hesapları sahte olarak işaretlenir.</div>
+    </div>
+    <div>
+     <label for="tw">Orijinal X (Twitter) hesabı</label>
+     <input id="tw" type="text" placeholder="https://x.com/orijinalhesap veya @orijinalhesap" autocomplete="off">
+     <div class="hint">Resmi X (Twitter) hesaplarınızı girin; diğer taklit hesaplar sahte olarak saptanır.</div>
+    </div>
+   </div>
 
-   <div class="foot">
-   <label class="chk"><input id="fp" type="checkbox" checked> Sayfa içeriklerini, sahte bahsetmeleri ve kopya benzerliğini karşılaştır</label>
-   <button id="go" type="submit">Taramayı başlat</button>
+   <div>
+    <label for="kw">Ekstra anahtar kelimeler (isteğe bağlı — boş bırakabilirsiniz)</label>
+    <input id="kw" type="text" placeholder="Boş bırakırsanız sistem otomatik üretir (giriş, kayıt, güncel adres, yeni adres...)" autocomplete="off">
+    <div id="autoprev" class="autoprev" hidden></div>
+    <div class="hint">Orijinal adresi yazdığınızda sistem giriş, kayıt, güncel giriş, yeni adres, destek ve geniş sayı kuşağını otomatik ekler.</div>
+   </div>
+
+   <div>
+    <label for="fakesamples">Sahte site / sahte yönlendirme örnekleri (kalıcı kaydedilir)</label>
+    <textarea id="fakesamples" rows="4" placeholder="Daha önce saptadığınız sahte siteleri veya sahte yönlendirme yapan linkleri buraya yapıştırın (her satıra bir link)&#10;https://sahte-site1.com/giris&#10;https://yonlendirme-ornegi.com/tıkla"></textarea>
+    <div class="hint">Bu alana yapıştırdığınız örnekler kalıcı hafızaya kaydedilir; sonraki taramalarda bunlara benzer yeni adresler ve yönlendirmeler otomatik aranır.</div>
+   </div>
+
+   <div class="grid2">
+     <div>
+      <label for="depth">Tarama derinliği</label>
+      <select id="depth" style="width:100%;min-height:54px"><option value="1">Hızlı: az aday, kısa süre</option><option value="2" selected>Standart: dengeli</option><option value="3">Derin: en çok sorgu &amp; sahte kopya/yönlendirme adayı</option></select>
+      <div class="hint">Derin taramada çok daha fazla arama sorgusu, sayısal kuşak, yönlendirme zinciri ve sahte kopya varyasyonu üretilir.</div>
+     </div><div></div>
+    </div>
+
+    <details id="manual">
+     <summary>Tarayıcıdan bulduğum linkleri / hesapları yapıştır ve kontrol et (isteğe bağlı)</summary>
+     <div class="hint" style="margin:10px 0">Aşağıdaki arama motoru bağlantıları sorgunu tarayıcıda açar. Bulduğun sahte siteleri, yönlendirmeleri veya Telegram/X linklerini aşağıya yapıştır.</div>
+     <div id="qlinks"></div>
+     <textarea id="manualurls" rows="5" placeholder="Her satıra bir link veya domain&#10;https://sahte-site.com/giris&#10;https://t.me/sahtekanal&#10;https://x.com/sahtehesap"></textarea>
+    </details>
+
+    <div class="foot">
+    <label class="chk"><input id="fp" type="checkbox" checked> Sayfa içeriklerini, sahte bahsetmeleri ve kopya benzerliğini karşılaştır</label>
+    <button id="go" type="submit">Taramayı başlat</button>
+   </div>
+  </form>
+
+  <p id="msg" role="alert"></p>
+
+  <div id="prog" hidden>
+   <div class="pmeta"><span id="stage">Başlatılıyor</span><span class="t" id="cnt"></span></div>
+   <div id="bar"><i></i></div>
   </div>
- </form>
 
- <p id="msg" role="alert"></p>
+  <section id="out" hidden>
+   <div class="meta-bar">
+    <span id="orig"></span>
+    <span id="engine"></span>
+   </div>
+   <div class="modstrip">
+    <span class="modchip">Kilitli Hedef Kapsamı: Aktif</span>
+    <span class="modchip">Geniş Sayı Kuşağı (-6..+25): Aktif</span>
+    <span class="modchip">Yönlendirme &amp; Köprü Zinciri: Aktif</span>
+    <span class="modchip">Sahte Kopya &amp; Bahsetme Analizi: Aktif</span>
+    <span class="modchip">Aegis Core &amp; Malt AI: Aktif</span>
+   </div>
 
- <div id="prog" hidden>
-  <div class="pmeta"><span id="stage">Başlatılıyor</span><span class="t" id="cnt"></span></div>
-  <div id="bar"><i></i></div>
+   <div class="stats" id="stats"></div>
+
+   <div id="social-sec" hidden>
+    <div class="sechead">
+     <h2>Sahte Telegram &amp; X (Twitter) hesapları ve sosyal yönlendirmeler <span class="t" id="soct"></span></h2>
+     <select id="socf">
+      <option value="all">Tüm sosyal medya bulguları</option>
+      <option value="danger">Yalnızca sahte / tehlikeli</option>
+      <option value="telegram">Yalnızca Telegram</option>
+      <option value="twitter">Yalnızca X (Twitter)</option>
+      <option value="safe">Resmi hesaplar</option>
+     </select>
+    </div>
+    <div class="cards" id="socrows"></div>
+   </div>
+
+   <div id="search-sec" hidden>
+    <div class="sechead">
+     <h2>Arama sonuçları, sahte yönlendirmeler, kopyalar ve bahsetmeler <span class="t" id="sct"></span></h2>
+     <select id="sf">
+      <option value="all">Tüm sonuçlar</option>
+      <option value="danger">Yalnızca tehlikeli</option>
+      <option value="warning">Yalnızca şüpheli</option>
+      <option value="safe">Yalnızca güvenilir</option>
+     </select>
+    </div>
+    <div class="cards" id="srows"></div>
+   </div>
+
+   <h2 id="sum"></h2>
+   <div class="tools">
+    <label class="t" for="min">Filtre:</label>
+    <select id="min">
+     <option value="0">Tüm kayıtlı domainler</option>
+     <option value="25" selected>Benzer / şüpheli domainler (25+)</option>
+     <option value="35">Orta ve yüksek risk (35+)</option>
+     <option value="60">Yalnızca yüksek risk (60+)</option>
+    </select>
+    <button class="ghost" id="copy" type="button">Adresleri kopyala</button>
+    <button class="ghost" id="csv" type="button">CSV indir</button>
+    <button class="ghost" id="jsonbtn" type="button">JSON indir</button>
+   </div>
+   <div class="wrap"><table><thead><tr><th>Risk</th><th>Adres</th><th>Teknik</th><th>Benzerlik</th><th>Kanıtlar</th><th></th></tr></thead><tbody id="rows"></tbody></table></div>
+
+   <section id="rp" hidden>
+    <h2 id="rh" style="margin-top:0"></h2>
+    <p class="t" id="rinfo"></p>
+    <textarea id="rtext" rows="10"></textarea>
+    <div class="tools">
+     <button id="rcopy" type="button">Metni kopyala</button>
+     <button class="ghost" id="rmark" type="button">Gönderdim, kaydet</button>
+     <button class="ghost" id="ralive" type="button">Hâlâ yayında mı?</button>
+     <span class="t" id="rstat"></span>
+    </div>
+    <div class="t">Bildirim kanalları: <a href="https://www.ihbarweb.org.tr/" target="_blank" rel="noopener">İhbarWeb</a> · <a href="https://www.usom.gov.tr/ihbar-bildir.html" target="_blank" rel="noopener">USOM</a> · <a href="https://safebrowsing.google.com/safebrowsing/report_phish/" target="_blank" rel="noopener">Google Safe Browsing</a></div>
+   </section>
+
+   <p class="note-foot">Risk skoru olasılık göstergesidir, kesin hüküm değildir; bildirim öncesi kanıtları doğrulayın.</p>
+  </section>
  </div>
 
- <section id="out" hidden>
-  <div class="meta-bar">
-   <span id="orig"></span>
-   <span id="engine"></span>
-  </div>
-  <div class="modstrip">
-   <span class="modchip">Kilitli Hedef Kapsamı: Aktif</span>
-   <span class="modchip">Geniş Sayı Kuşağı (-6..+25): Aktif</span>
-   <span class="modchip">Yönlendirme &amp; Köprü Zinciri: Aktif</span>
-   <span class="modchip">Sahte Kopya &amp; Bahsetme Analizi: Aktif</span>
-   <span class="modchip">Yapay Zeka &amp; Tehdit İstihbaratı: Aktif</span>
-  </div>
-
-  <div class="stats" id="stats"></div>
-
-  <div id="social-sec" hidden>
-   <div class="sechead">
-    <h2>Sahte Telegram &amp; X (Twitter) hesapları ve sosyal yönlendirmeler <span class="t" id="soct"></span></h2>
-    <select id="socf">
-     <option value="all">Tüm sosyal medya bulguları</option>
-     <option value="danger">Yalnızca sahte / tehlikeli</option>
-     <option value="telegram">Yalnızca Telegram</option>
-     <option value="twitter">Yalnızca X (Twitter)</option>
-     <option value="safe">Resmi hesaplar</option>
-    </select>
+ <section class="malt-ai" id="view-malt">
+  <div class="malt-head">
+   <div class="malt-title">
+    <h2>Malt AI — İstihbarat &amp; Derin Araştırma Asistanı</h2>
+    <span class="icls" id="malt-badge">Hazır</span>
    </div>
-   <div class="cards" id="socrows"></div>
+   <span class="t" id="malt-focus">Tarama &amp; Aegis Core bağlamına bağlı</span>
   </div>
-
-  <div id="search-sec" hidden>
-   <div class="sechead">
-    <h2>Arama sonuçları, sahte yönlendirmeler, kopyalar ve bahsetmeler <span class="t" id="sct"></span></h2>
-    <select id="sf">
-     <option value="all">Tüm sonuçlar</option>
-     <option value="danger">Yalnızca tehlikeli</option>
-     <option value="warning">Yalnızca şüpheli</option>
-     <option value="safe">Yalnızca güvenilir</option>
-    </select>
-   </div>
-   <div class="cards" id="srows"></div>
+  <div class="malt-chips">
+   <button type="button" class="malt-chip" data-mq="En kritik 5 sahte kopya ve yönlendirme bulgusunu kanıtlarıyla özetle">En kritik bulguları özetle</button>
+   <button type="button" class="malt-chip" data-mq="Bu bulgulara dayanarak bir sonraki tarama için en niş 10 yeni arama sorgusu öner">Niş sorgu öner</button>
+   <button type="button" class="malt-chip" data-mq="Tespit edilen yönlendirme zincirlerinde ortak altyapı veya taktik kalıpları var mı?">Yönlendirme taktiklerini analiz et</button>
+   <button type="button" class="malt-chip" data-mq="Yüksek riskli domainler için İhbarWeb ve USOM bildirim özeti hazırla">Bildirim özeti çıkar</button>
   </div>
-
-  <h2 id="sum"></h2>
-  <div class="tools">
-   <label class="t" for="min">Filtre:</label>
-   <select id="min">
-    <option value="0">Tüm kayıtlı domainler</option>
-    <option value="25" selected>Benzer / şüpheli domainler (25+)</option>
-    <option value="35">Orta ve yüksek risk (35+)</option>
-    <option value="60">Yalnızca yüksek risk (60+)</option>
-   </select>
-   <button class="ghost" id="copy" type="button">Adresleri kopyala</button>
-   <button class="ghost" id="csv" type="button">CSV indir</button>
-   <button class="ghost" id="jsonbtn" type="button">JSON indir</button>
+  <div class="malt-row">
+   <input id="malt-q" type="text" placeholder="Malt AI'ye sorun: örn. 'sekabe giriş sonuçları gerçekten sahte mi?' veya derin araştırma isteyin..." autocomplete="off">
+   <label class="chk" style="margin:0"><input id="malt-deep" type="checkbox"> Derin Arama</label>
+   <button id="malt-ask" type="button">Malt AI'ye Sor</button>
   </div>
-  <div class="wrap"><table><thead><tr><th>Risk</th><th>Adres</th><th>Teknik</th><th>Benzerlik</th><th>Kanıtlar</th><th></th></tr></thead><tbody id="rows"></tbody></table></div>
-
-  <section id="rp" hidden>
-   <h2 id="rh" style="margin-top:0"></h2>
-   <p class="t" id="rinfo"></p>
-   <textarea id="rtext" rows="10"></textarea>
-   <div class="tools">
-    <button id="rcopy" type="button">Metni kopyala</button>
-    <button class="ghost" id="rmark" type="button">Gönderdim, kaydet</button>
-    <button class="ghost" id="ralive" type="button">Hâlâ yayında mı?</button>
-    <span class="t" id="rstat"></span>
-   </div>
-   <div class="t">Bildirim kanalları: <a href="https://www.ihbarweb.org.tr/" target="_blank" rel="noopener">İhbarWeb</a> · <a href="https://www.usom.gov.tr/ihbar-bildir.html" target="_blank" rel="noopener">USOM</a> · <a href="https://safebrowsing.google.com/safebrowsing/report_phish/" target="_blank" rel="noopener">Google Safe Browsing</a></div>
-  </section>
-
-  <p class="note-foot">Risk skoru olasılık göstergesidir, kesin hüküm değildir; bildirim öncesi kanıtları doğrulayın.</p>
+  <div class="malt-ans" id="malt-ans" hidden></div>
  </section>
 </main>
 <script>
-const $=s=>document.querySelector(s);let job=null,rows=[],srows=[],socrows=[];
+const $=s=>document.querySelector(s);let job=null,rows=[],srows=[],socrows=[],cur='';
 const isCom=d=>String(d||'').trim().toLowerCase().replace(/^www\./,'').endsWith('.com');
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const msg=t=>$('#msg').textContent=t||'';
+function switchTab(tab){
+ const isScan=tab==='scan';
+ $('#tab-scan').classList.toggle('active',isScan);
+ $('#tab-malt').classList.toggle('active',!isScan);
+ $('#view-scan').hidden=!isScan;
+ $('#view-malt').hidden=false;
+ if(!isScan)$('#view-malt').scrollIntoView({behavior:'smooth'});
+}
+$('#tab-scan').onclick=()=>switchTab('scan');
+$('#tab-malt').onclick=()=>switchTab('malt');
 function truncVariants(stem){
  const s=String(stem||'').toLowerCase().replace(/[^a-z0-9]/g,'');
  if(s.length<5)return [];
@@ -955,7 +1217,7 @@ $('#f').onsubmit=async e=>{
  e.preventDefault();
  const url=$('#url').value.trim();
  if(!url){msg('Lütfen tanımlı orijinal sitenin adresini girin (örneğin site.com).');return}
- msg('');$('#go').disabled=true;$('#out').hidden=true;$('#social-sec').hidden=true;$('#search-sec').hidden=true;$('#rp').hidden=true;
+ msg('');$('#go').disabled=true;$('#out').hidden=true;$('#social-sec').hidden=true;$('#search-sec').hidden=true;$('#rp').hidden=true;$('#malt-ans').hidden=true;
  $('#prog').hidden=false;$('#stage').textContent='Başlatılıyor';$('#cnt').textContent='';$('#bar i').style.width='0';
  const r=await fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url,keywords:$('#kw').value,own:$('#own').value,official_tg:$('#tg').value,official_x:$('#tw').value,fake_samples:$('#fakesamples').value,fetch_pages:$('#fp').checked,depth:$('#depth').value,manual:$('#manualurls').value})});
  const j=await r.json();
@@ -979,8 +1241,31 @@ async function poll(){
  const offTw=(j.official_social?.twitter||[]).map(h=>'@'+h).join(', ');
  $('#orig').innerHTML='Hedef: <strong>'+esc(j.original.domain)+'</strong>'+(offTg?' · Resmi TG: <strong>'+esc(offTg)+'</strong>':'')+(offTw?' · Resmi X: <strong>'+esc(offTw)+'</strong>':'');
  $('#engine').innerHTML='Arama Motoru: <strong>'+(j.search_engine||'Bing / DDG / Yahoo')+'</strong>'+(j.stats?' · Oto-kelime: <strong>'+(j.stats.auto_keywords||0)+'</strong> · Kayıtlı örnek: <strong>'+j.stats.saved_samples+'</strong> · Üretilen aday: <strong>'+j.stats.candidates+'</strong> · DNS canlı: <strong>'+j.stats.dns_live+'</strong>':'');
+ $('#malt-badge').textContent=j.ai_active||'Malt AI';
  renderStats();renderSocial();renderSearch();render();$('#out').hidden=false;$('#out').scrollIntoView({behavior:'smooth'});
 }
+async function askMaltAI(customQ){
+ const q=(customQ||$('#malt-q').value).trim();
+ if(!q)return;
+ $('#malt-q').value=q;
+ $('#malt-ask').disabled=true;
+ const box=$('#malt-ans');
+ box.hidden=false;
+ box.textContent=$('#malt-deep').checked?'Malt AI derin araştırma yapıyor...':'Malt AI analiz ediyor...';
+ try{
+  const r=await fetch('/api/assistant',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:job||'',question:q,focus_domain:cur||'',deep:!!$('#malt-deep').checked})});
+  const j=await r.json();
+  $('#malt-badge').textContent=j.provider||'Malt AI';
+  box.textContent=j.answer||j.error||'Yanıt alınamadı.';
+ }catch(err){
+  box.textContent='Malt AI bağlantı hatası: '+err;
+ }finally{
+  $('#malt-ask').disabled=false;
+ }
+}
+$('#malt-ask').onclick=()=>askMaltAI();
+$('#malt-q').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();askMaltAI()}};
+document.querySelectorAll('.malt-chip').forEach(btn=>{btn.onclick=()=>askMaltAI(btn.dataset.mq)});
 function chainHtml(x){
  if(!x.chain||x.chain.length<2)return '';
  return '<ol class="chain">'+x.chain.map(s=>{const i=s.indexOf(': ');return '<li><span class="how">'+esc(s.slice(0,i))+'</span><span>'+esc(s.slice(i+2))+'</span></li>'}).join('')+'</ol>';
@@ -1047,9 +1332,9 @@ function render(){
  </tr>`).join('') || '<tr><td colspan="6" class="t">Seçilen risk filtresiyle eşleşen kayıt bulunamadı.</td></tr>';
 }
 $('#min').onchange=()=>{render();renderStats()};
-let cur='';
 $('#rows').onclick=async e=>{
  const d=e.target.dataset.d;if(!d)return;cur=d;
+ $('#malt-focus').textContent='Odak domain: '+d;
  $('#rstat').textContent='';$('#rp').hidden=false;$('#rh').textContent=d+' için şikayet taslağı';$('#rtext').value='Hazırlanıyor...';
  const j=await (await fetch('/api/report?id='+job+'&domain='+encodeURIComponent(d))).json();
  $('#rtext').value=j.draft;
@@ -1148,6 +1433,18 @@ class Handler(BaseHTTPRequestHandler):
         if content_length < 0 or content_length > 65536:
             return self.send('{"error":"İstek boyutu sınırı aşıldı"}', code=413)
         path = urlparse(self.path).path
+        if path == "/api/assistant":
+            try:
+                body = json.loads(self.rfile.read(content_length) or b"{}")
+                jid = str(body.get("id", "")).strip()
+                question = str(body.get("question", "")).strip()[:1000]
+                focus_dom = valid_domain(body.get("focus_domain", "")) or ""
+                deep = bool(body.get("deep", False))
+                samples_cnt = len(dp.load_fake_samples(FAKE_SAMPLES_FILE))
+                reply = ask_malt_platform(question, job=JOBS.get(jid), focus_domain=focus_dom, sample_count=samples_cnt, deep=deep)
+                return self.send(json.dumps(reply, ensure_ascii=False))
+            except Exception as e:
+                return self.send(json.dumps({"error": f"Malt AI hatası: {e}"}, ensure_ascii=False), code=400)
         if path == "/api/mark":
             d = valid_domain(json.loads(self.rfile.read(content_length) or b"{}").get("domain", ""))
             if not d:
