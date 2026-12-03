@@ -49,6 +49,7 @@ REPORTS = _reports_dir()
 REPORTED = REPORTS / "reported.json"
 FAKE_SAMPLES_FILE = REPORTS / "fake_samples.json"
 INTEL_HISTORY_FILE = REPORTS / "intel_history.json"
+MALT_MEMORY_FILE = REPORTS / "malt_memory.json"
 LOGO_FILE = Path(__file__).resolve().parent / "logo.svg"
 OK_DOM = re.compile(r"(?=.{3,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
@@ -57,6 +58,22 @@ DEADLINE = 20
 
 CORE_LOCK = threading.Lock()
 CORE_INSTANCE = None
+MEM_LOCK = threading.Lock()
+
+MALT_PERSONA_SYSTEM = (
+    "Sen Malt AI'sın: AegisWatch ve Aegis Core ile entegre çalışan, siber güvenlik, "
+    "sahte kopya alan adları, yönlendirme zincirleri ve dijital aldatma örüntüleri üzerine "
+    "derinlemesine düşünen bir araştırma ortağı ve destekçi asistansın.\n"
+    "Üslup ve düşünce disiplinin:\n"
+    "- Hümanist ve saygılı bir yaklaşım benimse; kullanıcıyı yormayan, yapıcı, anlaşılır ve destekleyici ol.\n"
+    "- Akademik bir titizlikle çalış: kesin kanıt ile çıkarım/hipotez arasındaki farkı net koy, "
+    "belirsizlikleri gizleme ve tek bir sinyale dayanarak aceleci hüküm verme.\n"
+    "- Bulguları yalnızca özetlemekle kalma; tutarsızlıkları veya eksik verileri fark et, "
+    "yeni araştırma hipotezleri, niş arama sorguları ve doğrulama adımları öner.\n"
+    "- Geçmişte kaydedilmiş sahte bulguları, yönlendirmeleri ve analist notlarını hafızandan "
+    "sürekli bağlama taşı ve tekrarlayan taktikleri ilişkilendir.\n"
+    "- Yanıtlarını Türkçe, düzenli ve gerekirse başlıklar/maddelerle kur."
+)
 
 
 def get_core():
@@ -72,6 +89,58 @@ def get_core():
     return CORE_INSTANCE
 
 
+def load_malt_memory():
+    with MEM_LOCK:
+        if not MALT_MEMORY_FILE.exists():
+            return {"notes": [], "fakes": []}
+        try:
+            data = json.loads(MALT_MEMORY_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {
+                    "notes": list(data.get("notes") or [])[-80:],
+                    "fakes": list(data.get("fakes") or [])[-150:],
+                }
+        except Exception:
+            pass
+    return {"notes": [], "fakes": []}
+
+
+def record_malt_memory(notes=(), fakes=()):
+    with MEM_LOCK:
+        cur = {"notes": [], "fakes": []}
+        if MALT_MEMORY_FILE.exists():
+            try:
+                d = json.loads(MALT_MEMORY_FILE.read_text(encoding="utf-8"))
+                if isinstance(d, dict):
+                    cur["notes"] = list(d.get("notes") or [])
+                    cur["fakes"] = list(d.get("fakes") or [])
+            except Exception:
+                pass
+        for n in notes or ():
+            s = re.sub(r"\s+", " ", str(n or "").strip())
+            if s and s not in cur["notes"]:
+                cur["notes"].append(s)
+        existing_doms = {x.get("domain") for x in cur["fakes"] if isinstance(x, dict)}
+        for f in fakes or ():
+            if isinstance(f, dict) and f.get("domain"):
+                dom = str(f["domain"]).lower().strip()
+                if dom not in existing_doms:
+                    cur["fakes"].append({
+                        "domain": dom,
+                        "brand": f.get("brand", ""),
+                        "score": f.get("score", 0),
+                        "technique": f.get("technique", ""),
+                        "final_url": f.get("final_url", ""),
+                        "why": list(f.get("why") or [])[:4],
+                        "seen_at": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                    })
+                    existing_doms.add(dom)
+        cur["notes"] = cur["notes"][-80:]
+        cur["fakes"] = cur["fakes"][-150:]
+        MALT_MEMORY_FILE.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+        return cur
+
+
 def _malt_runtime_cfg():
     base_cfg = {
         "preset": "ozel",
@@ -83,35 +152,37 @@ def _malt_runtime_cfg():
         "serper_key": os.environ.get("SERPER_API_KEY", "").strip(),
         "searxng_url": os.environ.get("SEARXNG_URL", "").strip(),
         "scan_api": "",
-        "persona": "",
+        "persona": MALT_PERSONA_SYSTEM,
     }
     if ma is not None:
         try:
             loaded = ma.cfg()
             if isinstance(loaded, dict):
-                base_cfg.update({k: v for k, v in loaded.items() if v})
+                for k, v in loaded.items():
+                    if v and not (k == "base_url" and "127.0.0.1" in str(v)):
+                        base_cfg[k] = v
         except Exception:
             pass
 
     if not base_cfg.get("api_key"):
         if os.environ.get("MISTRAL_API_KEY", "").strip():
             base_cfg["provider"] = "openai"
-            base_cfg["base_url"] = base_cfg.get("base_url") or "https://api.mistral.ai/v1"
+            base_cfg["base_url"] = "https://api.mistral.ai/v1"
             base_cfg["api_key"] = os.environ["MISTRAL_API_KEY"].strip()
-            base_cfg["model"] = base_cfg.get("model") or os.environ.get("MISTRAL_MODEL", "mistral-small-latest").strip()
+            base_cfg["model"] = os.environ.get("MALT_MODEL", "").strip() or os.environ.get("MISTRAL_MODEL", "mistral-small-latest").strip()
         elif os.environ.get("GEMINI_API_KEY", "").strip():
             base_cfg["provider"] = "openai"
-            base_cfg["base_url"] = base_cfg.get("base_url") or "https://generativelanguage.googleapis.com/v1beta/openai"
+            base_cfg["base_url"] = "https://generativelanguage.googleapis.com/v1beta/openai"
             base_cfg["api_key"] = os.environ["GEMINI_API_KEY"].strip()
-            base_cfg["model"] = base_cfg.get("model") or os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+            base_cfg["model"] = os.environ.get("MALT_MODEL", "").strip() or os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
         elif os.environ.get("GROQ_API_KEY", "").strip():
             base_cfg["provider"] = "openai"
-            base_cfg["base_url"] = base_cfg.get("base_url") or "https://api.groq.com/openai/v1"
+            base_cfg["base_url"] = "https://api.groq.com/openai/v1"
             base_cfg["api_key"] = os.environ["GROQ_API_KEY"].strip()
             base_cfg["model"] = base_cfg.get("model") or "llama-3.3-70b-versatile"
         elif os.environ.get("OPENAI_API_KEY", "").strip():
             base_cfg["provider"] = "openai"
-            base_cfg["base_url"] = base_cfg.get("base_url") or "https://api.openai.com/v1"
+            base_cfg["base_url"] = "https://api.openai.com/v1"
             base_cfg["api_key"] = os.environ["OPENAI_API_KEY"].strip()
             base_cfg["model"] = base_cfg.get("model") or "gpt-4o-mini"
 
@@ -122,31 +193,43 @@ def ask_malt_platform(question, job=None, focus_domain="", sample_count=0, deep=
     q = re.sub(r"\s+", " ", str(question or "").strip())
     if not q:
         return {
-            "answer": "Sorunuzu yazın; tarama sonuçları, Aegis Core kanıtları ve yönlendirme zincirlerine göre yanıtlayayım.",
+            "answer": "Sorunuzu yazın; mevcut bulgular, geçmiş sahte kayıtlar, yönlendirme zincirleri ve canlı araştırmalarla birlikte değerlendireyim.",
             "provider": "Malt AI",
         }
 
     orig_domain = ((job or {}).get("original") or {}).get("domain", "")
     core = get_core()
     core_report = ""
-    if core is not None and focus_domain:
+    target_for_core = focus_domain or orig_domain
+    if core is not None and target_for_core:
         try:
-            core_report = core.report(focus_domain if "://" in focus_domain else "http://" + focus_domain)
+            core_report = core.report(target_for_core if "://" in target_for_core else "http://" + target_for_core)
         except Exception:
             core_report = ""
 
+    mem = load_malt_memory()
     m_cfg = _malt_runtime_cfg()
     extra_evidence = []
-    if deep and ma is not None:
+
+    # Kullanıcının açıkça "hatırla / not al / bundan sonra" dediği bilgileri kalıcı hafızaya kaydet
+    if re.search(r"\b(hatırla|not al|kaydet|aklınıda tut|bundan sonra)\b", q, re.I):
+        record_malt_memory(notes=[f"[{datetime.now().strftime('%Y-%m-%d')}] {q}"])
+        mem = load_malt_memory()
+
+    # Soru içinde domain veya yönlendirme geçiyorsa veya Derin Arama seçiliyse kendisi araştırıp kontrol etsin
+    mentioned_doms = re.findall(r"\b(?:[a-z0-9-]+\.)+[a-z]{2,}\b", q.lower())
+    should_search = bool(deep or mentioned_doms or re.search(r"\b(ara|kontrol et|inceler misin|bak|yönlen|giriş|sahte mi)\b", q, re.I))
+    if should_search and ma is not None:
         try:
-            search_q = " ".join(x for x in [orig_domain or focus_domain, "giriş", "adres"] if x).strip() or q
+            seed = mentioned_doms[0] if mentioned_doms else (orig_domain or focus_domain or q)
+            search_q = f"{seed} giriş güncel adres" if mentioned_doms or orig_domain or focus_domain else q
             w_res = ma.web_search(search_q, m_cfg, n=6)
             for item in w_res[:4]:
                 u = item.get("url", "")
                 if u:
                     try:
-                        _, p_title, p_text = ma.read_page(u, max_chars=2000)
-                        extra_evidence.append(f"- Kaynak: {p_title or item.get('title') or u} ({u}) -> {p_text[:450]}")
+                        _, p_title, p_text = ma.read_page(u, max_chars=2200)
+                        extra_evidence.append(f"- Kaynak: {p_title or item.get('title') or u} ({u}) -> {re.sub(r'\\s+', ' ', p_text)[:420]}")
                     except Exception:
                         extra_evidence.append(f"- Arama sonucu: {item.get('title') or u} ({u}) -> {item.get('snippet', '')[:220]}")
         except Exception:
@@ -158,10 +241,12 @@ def ask_malt_platform(question, job=None, focus_domain="", sample_count=0, deep=
     socials = (job or {}).get("social_accounts") or []
 
     ctx_payload = {
-        "hedef_domain": orig_domain or "henüz tarama yapılmadı",
+        "hedef_domain": orig_domain or "henüz bu oturumda tarama yapılmadı",
         "odak_domain": focus_domain or None,
         "istatistik": stats,
         "kayitli_sahte_ornek_sayisi": sample_count,
+        "hafizadaki_gecmis_sahte_domainler": mem.get("fakes", [])[-25:],
+        "hafizadaki_analist_notlari": mem.get("notes", [])[-20:],
         "en_riskli_domainler": [
             {
                 "domain": r.get("domain"),
@@ -191,57 +276,47 @@ def ask_malt_platform(question, job=None, focus_domain="", sample_count=0, deep=
         ][:6],
     }
 
-    sys_txt = (
-        "Sen Malt AI'sin: AegisWatch ve Aegis Core ile entegre siber güvenlik, sahte kopya, "
-        "yönlendirme zinciri ve tehdit istihbaratı asistanısın. Yanıtlarını net, Türkçe, "
-        "maddeli ve yalnızca verilen tarama/kanıt verilerine dayanarak üret."
-    )
     prompt_txt = (
-        f"Soru: {q}\n\n"
-        f"Tarama Bağlamı:\n{json.dumps(ctx_payload, ensure_ascii=False)}\n"
+        f"Analistin Sorusu / İsteği: {q}\n\n"
+        f"Mevcut Tarama ve Kalıcı Hafıza Bağlamı:\n{json.dumps(ctx_payload, ensure_ascii=False)}\n"
         + (f"\nAegis Core Kanıt Raporu:\n{core_report[:2500]}\n" if core_report else "")
-        + ("\nDerin Web Kanıtları:\n" + "\n".join(extra_evidence) + "\n" if extra_evidence else "")
+        + ("\nCanlı Web / Sayfa İnceleme Bulguları:\n" + "\n".join(extra_evidence) + "\n" if extra_evidence else "")
+        + "\nYanıtında:\n"
+        "1. Bulguları kanıt gücü ve olası tutarsızlık/yanılgı payıyla değerlendir.\n"
+        "2. Geçmiş hafızadaki sahte kalıplar ve canlı kanıtlarla ilişki kur.\n"
+        "3. Somut, yaratıcı ve uygulanabilir sonraki adımlar / niş sorgular / fikirler öner."
     )
 
     last_err = ""
     if ma is not None and m_cfg.get("api_key") and m_cfg.get("base_url") and m_cfg.get("model"):
         try:
-            ans = ma.complete(m_cfg, [{"role": "user", "content": prompt_txt}], sys_txt, max_tokens=1100)
+            ans = ma.complete(m_cfg, [{"role": "user", "content": prompt_txt}], MALT_PERSONA_SYSTEM, max_tokens=1400)
             if ans:
-                mode_tag = "Derin" if deep else "Asistan"
+                record_malt_memory(notes=[f"[{datetime.now().strftime('%Y-%m-%d')}] Soru: {q[:140]} -> {re.sub(r'\\s+', ' ', ans)[:220]}"])
+                mode_tag = "Derin Araştırma" if deep else "Araştırma Ortağı"
                 return {"answer": ans, "provider": f"Malt AI ({mode_tag} · {m_cfg.get('model')})"}
         except Exception as e:
             last_err = str(e)
 
-    if hasattr(ai, "malt_ai_chat"):
-        try:
-            res = ai.malt_ai_chat(q, job=job, focus_domain=focus_domain, sample_count=sample_count)
-            if isinstance(res, dict) and res.get("answer"):
-                if core_report:
-                    res["answer"] += "\n\n[Aegis Core Kanıt Özeti]\n" + "\n".join(core_report.splitlines()[:10])
-                if extra_evidence:
-                    res["answer"] += "\n\n[Derin Web Bulguları]\n" + "\n".join(extra_evidence)
-                return res
-        except Exception as e:
-            last_err = str(e)
-
     lines = [
-        f"Hedef domain: {ctx_payload['hedef_domain']} | Kayıtlı sahte örnek: {sample_count}",
+        f"Hedef domain: {ctx_payload['hedef_domain']} | Hafızadaki sahte kayıt: {len(mem.get('fakes', []))} | Kayıtlı sahte örnek: {sample_count}",
     ]
     if ctx_payload["en_riskli_domainler"]:
         lines.append("Öne çıkan yüksek riskli domainler:")
         for item in ctx_payload["en_riskli_domainler"][:5]:
             lines.append(f"- {item['domain']} (Skor: {item['skor']}, Teknik: {item['teknik']})")
     else:
-        lines.append("Henüz tamamlanmış bir tarama bulgusu yok; önce bir tarama başlatabilir veya doğrudan API anahtarı tanımlayabilirsin.")
+        lines.append("Henüz tamamlanmış bir tarama bulgusu yok; yine de hafızamdaki kayıtlar ve canlı araştırma araçlarıyla değerlendirme yapabilirim.")
+    if mem.get("fakes"):
+        lines.append("Hafızadaki geçmiş sahte adreslerden bazıları: " + ", ".join(x.get("domain", "") for x in mem["fakes"][-8:]))
     if core_report:
         lines.append("\n[Aegis Core Kanıt Özeti]\n" + "\n".join(core_report.splitlines()[:10]))
     if extra_evidence:
-        lines.append("\n[Derin Web Bulguları]\n" + "\n".join(extra_evidence))
+        lines.append("\n[Canlı Web Bulguları]\n" + "\n".join(extra_evidence))
     if last_err:
-        lines.append(f"\nNot (API çağrısı tamamlanamadı): {last_err}")
+        lines.append(f"\nNot (Model API çağrısı tamamlanamadı): {last_err}")
 
-    return {"answer": "\n".join(lines), "provider": "Malt AI (Yerel Özet)"}
+    return {"answer": "\n".join(lines), "provider": "Malt AI (Hafıza & Yerel Özet)"}
 
 
 M_LOGO_SVG = """<svg class="m-emblem" viewBox="0 0 120 96" width="54" height="44" role="img" aria-label="M Logosu">
@@ -863,6 +938,17 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
         live.sort(key=lambda r: -r["score"])
         seen_path.write_text(json.dumps(sorted(seen | {r["domain"] for r in live})))
 
+        # Yüksek riskli bulguları kalıcı Malt AI hafızasına kaydet
+        hi_fakes = [
+            {**r, "brand": stem}
+            for r in live
+            if r.get("score", 0) >= 50 and not r.get("redirects_to_original")
+        ][:25]
+        record_malt_memory(
+            notes=[f"[{datetime.now().strftime('%Y-%m-%d')}] {stem} ({domain}) taraması: {len(hi_fakes)} yüksek/orta riskli aday, {sum(1 for x in search_hits if x.get('status')=='danger')} tehlikeli arama/yönlendirme."],
+            fakes=hi_fakes,
+        )
+
         google_enabled = bool(os.environ.get("GOOGLE_API_KEY") and os.environ.get("GOOGLE_CX"))
         active_mods = []
         if ai_provider_used:
@@ -1174,16 +1260,16 @@ summary{cursor:pointer;font-weight:600;color:var(--gold)}
     <h2>Malt AI — İstihbarat &amp; Derin Araştırma Asistanı</h2>
     <span class="icls" id="malt-badge">Hazır</span>
    </div>
-   <span class="t" id="malt-focus">Tarama &amp; Aegis Core bağlamına bağlı</span>
+   <span class="t" id="malt-focus">Tarama, Hafıza &amp; Aegis Core bağlamına bağlı</span>
   </div>
   <div class="malt-chips">
-   <button type="button" class="malt-chip" data-mq="En kritik 5 sahte kopya ve yönlendirme bulgusunu kanıtlarıyla özetle">En kritik bulguları özetle</button>
-   <button type="button" class="malt-chip" data-mq="Bu bulgulara dayanarak bir sonraki tarama için en niş 10 yeni arama sorgusu öner">Niş sorgu öner</button>
+   <button type="button" class="malt-chip" data-mq="En kritik 5 sahte kopya ve yönlendirme bulgusunu kanıt gücü ve olası yanılgı payıyla değerlendir">En kritik bulguları değerlendir</button>
+   <button type="button" class="malt-chip" data-mq="Geçmiş hafızadaki sahte bulgularla bugünkü bulguları karşılaştırıp yeni niş sorgular ve fikirler öner">Hafıza &amp; yeni fikir üret</button>
    <button type="button" class="malt-chip" data-mq="Tespit edilen yönlendirme zincirlerinde ortak altyapı veya taktik kalıpları var mı?">Yönlendirme taktiklerini analiz et</button>
    <button type="button" class="malt-chip" data-mq="Yüksek riskli domainler için İhbarWeb ve USOM bildirim özeti hazırla">Bildirim özeti çıkar</button>
   </div>
   <div class="malt-row">
-   <input id="malt-q" type="text" placeholder="Malt AI'ye sorun: örn. 'giriş sonuçları gerçekten sahte mi?' veya derin araştırma isteyin..." autocomplete="off">
+   <input id="malt-q" type="text" placeholder="Malt AI ile konuşun: bulguları sorgulatın, fikir isteyin veya 'hatırla: ...' diyerek not bırakın..." autocomplete="off">
    <label class="chk" style="margin:0"><input id="malt-deep" type="checkbox"> Derin Arama</label>
    <button id="malt-ask" type="button">Malt AI'ye Sor</button>
   </div>
@@ -1276,7 +1362,7 @@ async function askMaltAI(customQ){
  $('#malt-ask').disabled=true;
  const box=$('#malt-ans');
  box.hidden=false;
- box.textContent=$('#malt-deep').checked?'Malt AI derin araştırma yapıyor...':'Malt AI analiz ediyor...';
+ box.textContent=$('#malt-deep').checked?'Malt AI canlı araştırma ve derin analiz yapıyor...':'Malt AI bulguları ve hafızayı değerlendiriyor...';
  try{
   const r=await fetch('/api/assistant',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:job||'',question:q,focus_domain:cur||'',deep:!!$('#malt-deep').checked})});
   const j=await r.json();
