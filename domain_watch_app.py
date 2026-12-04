@@ -54,7 +54,6 @@ def get_aegis_platform():
     return AEGIS_PLATFORM
 
 
-
 def _reports_dir():
     for base in (Path(__file__).resolve().parent, Path.home()):
         d = base / "reports"
@@ -233,12 +232,10 @@ def ask_malt_platform(question, job=None, focus_domain="", sample_count=0, deep=
     m_cfg = _malt_runtime_cfg()
     extra_evidence = []
 
-    # Kullanıcının açıkça "hatırla / not al / bundan sonra" dediği bilgileri kalıcı hafızaya kaydet
     if re.search(r"\b(hatırla|not al|kaydet|aklınıda tut|bundan sonra)\b", q, re.I):
         record_malt_memory(notes=[f"[{datetime.now().strftime('%Y-%m-%d')}] {q}"])
         mem = load_malt_memory()
 
-    # Soru içinde domain veya yönlendirme geçiyorsa veya Derin Arama seçiliyse kendisi araştırıp kontrol etsin
     mentioned_doms = re.findall(r"\b(?:[a-z0-9-]+\.)+[a-z]{2,}\b", q.lower())
     should_search = bool(deep or mentioned_doms or re.search(r"\b(ara|kontrol et|inceler misin|bak|yönlen|giriş|sahte mi)\b", q, re.I))
     if should_search and ma is not None:
@@ -980,7 +977,6 @@ def run_job(jid, url, keywords, fetch_pages, own_extra=(), depth=2, manual=(), o
         live.sort(key=lambda r: -r["score"])
         seen_path.write_text(json.dumps(sorted(seen | {r["domain"] for r in live})))
 
-        # Yüksek riskli bulguları kalıcı Malt AI hafızasına kaydet
         hi_fakes = [
             {**r, "brand": stem}
             for r in live
@@ -1586,6 +1582,39 @@ class Handler(BaseHTTPRequestHandler):
         if content_length < 0 or content_length > 65536:
             return self.send('{"error":"İstek boyutu sınırı aşıldı"}', code=413)
         path = urlparse(self.path).path
+        if path in ("/api/aegis/investigate", "/api/aegis/search"):
+            bridge_token = os.environ.get("AEGIS_BRIDGE_TOKEN", "").strip()
+            if bridge_token:
+                auth = str(self.headers.get("Authorization", "")).strip()
+                if auth != f"Bearer {bridge_token}":
+                    return self.send('{"error":"Yetkisiz erişim"}', code=401)
+            try:
+                payload = json.loads(self.rfile.read(content_length) or b"{}")
+            except Exception:
+                return self.send('{"error":"Geçersiz JSON"}', code=400)
+
+            if path == "/api/aegis/search":
+                q = re.sub(r"\s+", " ", str(payload.get("query") or payload.get("keyword") or "")).strip()[:200]
+                if not q:
+                    return self.send('{"error":"query gerekli"}', code=400)
+                limit = max(1, min(15, int(payload.get("limit") or 8)))
+                hits = search_keyword_live(q, max_results=limit)
+                return self.send(json.dumps({"query": q, "results": hits}, ensure_ascii=False))
+
+            raw_target = str(payload.get("domain") or payload.get("url") or "").strip()
+            dom = valid_domain(raw_target)
+            if not dom:
+                return self.send('{"error":"Geçerli domain veya url gerekli"}', code=400)
+            brand_name = str(payload.get("brand") or "").strip() or dw.split_domain(dom)[0]
+            own_list = {dom}
+            for item in (payload.get("official_domains") or ()):
+                vd = valid_domain(item)
+                if vd:
+                    own_list.add(vd)
+            rec = check(dom, "bridge-investigate", dom, None, brand_name, own_list, bool(payload.get("fetch_page", True)))
+            rec["_rdap"] = True
+            safe_enrich(rec)
+            return self.send(json.dumps({"domain": dom, "brand": brand_name, "analysis": rec}, ensure_ascii=False))
         if path == "/api/assistant":
             try:
                 body = json.loads(self.rfile.read(content_length) or b"{}")
